@@ -7,3 +7,14 @@
 - extract_doc.py：PDF 按页、DOCX 按段落抽取并保留位置标记，
   空文本（扫描件）退出码 2 明示需 OCR。
 - 模板：评分对照表 CSV、审标报告、投标任务清单。
+
+## 1.1.0 — 2026-12-14
+
+- GitHub 同类项目调研（见 REFERENCES.md）：方法吸收、代码自研，
+  未复制上游源码（标擎 PolyForm 非商用、BidMaster-Pro AGPL、
+  tender-review-kit 许可未确认，均只借鉴思想）。
+- 新增双扫描撒网 scan_keywords.py + 覆盖护栏 check_coverage.py
+  （命中未交代完退出码 2，防漏抄红线），合成招标文本测试通过。
+- 新增合规检查清单模板；SKILL 增加 Go/No-Go、三道人工闸口、
+  暗标、素材索引、整改闭环。
+- 上游 wenbiao / aitoubiaoling-bid-review / BidMaster-Pro 已 fork 存档。
