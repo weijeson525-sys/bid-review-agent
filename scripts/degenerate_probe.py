@@ -22,6 +22,9 @@ def main() -> int:
         return 2
     text = open(sys.argv[1], encoding="utf-8", errors="replace").read()
     flags = []
+    if text and text.count("\ufffd") / len(text) > 0.02:
+        flags.append(f"A 乱码率过高({text.count(chr(0xfffd))}/{len(text)}), "
+                     "非UTF-8或损坏输出不得当审标结果")
     body = text.strip()
     if len(body) < 50:
         flags.append(f"A 输出过短({len(body)}字), 疑似退化/空答")
@@ -37,7 +40,7 @@ def main() -> int:
             flags.append(f"B 重复行占比{dup:.0%}, 疑似复读退化")
     m = re.search(r"(?:问题总数|共发现问题|问题合计)\s*[:：]?\s*(\d+)\s*(?:条|项|个)", body)
     items = len(re.findall(r"(?m)^\s*(?:\d+[.、)]|[-*]\s|问题\s*\d+)", body))
-    if m and items and abs(int(m.group(1)) - items) > 2:
+    if m and abs(int(m.group(1)) - items) > 2:
         flags.append(f"B 计数不符: 声称{m.group(1)} 枚举{items} (首行冻结嫌疑)")
     for fl in flags:
         print("DEGENERATE", fl)

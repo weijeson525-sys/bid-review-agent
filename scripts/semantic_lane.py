@@ -356,6 +356,9 @@ SYSTEM = """你是审标语义判定员。逐条判定投标文件对招标条�
 
 def split_chunks(text, size=3000, overlap=300):
     """Long-bid chunking: fixed windows with overlap, ids C001..."""
+    if size <= overlap or overlap < 0:
+        raise ValueError(
+            f"chunk size({size}) 须 > overlap({overlap})>=0，否则切块不前进")
     chunks, i = [], 0
     while i < len(text):
         chunks.append({"id": "C%03d" % (len(chunks) + 1),
@@ -470,6 +473,18 @@ def main():
     else:
         generic, pruning = prune_generic(tender, bid)
         clauses = clauses + generic
+    _ids = [c.get("id") for c in clauses]
+    if not clauses:
+        print("条款清单为空，拒绝报审完（招标抽取失败或确无要求须人工确认）",
+              file=sys.stderr)
+        return 2
+    if any(not i for i in _ids) or len(set(_ids)) != len(_ids):
+        print("条款 id 为空或重号，覆盖清点会被冒充，拒绝判定: %s" % _ids,
+              file=sys.stderr)
+        return 2
+    if a.batch <= 0 or a.chunk_chars < 0:
+        print("--batch 须>0、--chunk-chars 须>=0", file=sys.stderr)
+        return 2
     for rec in pruning["skipped"] + pruning["downgraded"] + \
             pruning["narrowed"]:
         print("[generic-prune] %s %s: %s"

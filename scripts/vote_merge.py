@@ -43,6 +43,10 @@ def main() -> int:
                          f"实际{len(findings)} (首行冻结嫌疑)")
         seen = set()
         for fd in findings:
+            if not fd.get("id") or fd.get("verdict") not in STRICT:
+                flags.append(f"非法判定条目 {path}: id={fd.get('id')!r} "
+                             f"verdict={fd.get('verdict')!r} 已剔除不投票")
+                continue
             key = (fd.get("id"), re.sub(r"\s+", "", fd.get("evidence") or ""))
             if key in seen:
                 flags.append(f"重复条目 {path} {fd.get('id')} 已去重")

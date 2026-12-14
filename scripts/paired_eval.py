@@ -20,8 +20,15 @@ def main() -> int:
     with open(sys.argv[1], encoding="utf-8") as f:
         d = json.load(f)
     if "mines" in d:
-        rows = [(m["id"], bool(m.get("bare")), bool(m.get("enhanced")))
-                for m in d["mines"]]
+        rows = []
+        for m in d["mines"]:
+            if type(m.get("bare")) is not bool or \
+                    type(m.get("enhanced")) is not bool:
+                print(f"paired_eval 字段类型错误 {m.get('id')}: "
+                      "bare/enhanced 须为 JSON bool（字符串'false'会被"
+                      "bool()误判为命中）", file=sys.stderr)
+                return 2
+            rows.append((m["id"], m["bare"], m["enhanced"]))
     else:
         bare, enh = set(d.get("bare", [])), set(d.get("enhanced", []))
         rows = [(i, i in bare, i in enh) for i in d["all"]]

@@ -322,7 +322,7 @@ def main():
                 marks.append("仅黑章候选（复印件？），人工确认原件")
             if exp_r and seals and "round" not in kinds:
                 marks.append("要求公章但仅见方章，疑似法人章代盖/两章互换")
-            if exp_s and not exp_r and seals and "square" not in kinds:
+            if exp_s and seals and "square" not in kinds:
                 marks.append("要求法人章但仅见圆章，疑似公章代盖/两章互换")
             all_seals = seals + black
             if all_seals and all(b["cy"] < 0.15 for _, _, b in all_seals) \

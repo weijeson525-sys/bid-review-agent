@@ -2,7 +2,12 @@
 """工程量清单清标 v1.7.0: 合计行复算不再误报BAD; 限价口径显式
 --limit-type price|amount (默认单价限价, 填错口径静默漏检是实测教训).
 CSV: 名称,数量,单价,合价[,限价]  Usage: check_boq.py BOQ.csv  Exit 2."""
-import argparse, csv, sys
+import argparse, csv, math, sys
+def _num(x):
+    v = float(str(x).replace(",", ""))
+    if not math.isfinite(v):
+        raise ValueError(f"非有限数 {x!r}")
+    return v
 from _guard import read_input
 def main():
     ap = argparse.ArgumentParser(description=__doc__)
@@ -13,12 +18,12 @@ def main():
     for r in rows:
         name = (r.get("名称") or "?").strip()
         if any(k in name for k in ("合计", "总计", "总价")):
-            try: declared = float(str(r.get("合价", "")).replace(",", ""))
+            try: declared = _num(r.get("合价", ""))
             except Exception: print(f"BAD 合计行金额不可解析: {r}"); bad += 1
             continue
         try:
-            qty = float(str(r["数量"]).replace(",", "")); price = float(str(r["单价"]).replace(",", ""))
-            amt = float(str(r["合价"]).replace(",", ""))
+            qty = _num(r["数量"]); price = _num(r["单价"])
+            amt = _num(r["合价"])
         except Exception:
             print(f"BAD 行数据不可解析: {name} {r}"); bad += 1; continue
         total += amt
@@ -28,7 +33,7 @@ def main():
             print(f"RISK 合价不符: {name} {qty}x{price}={qty*price:.2f} != {amt}"); bad += 1
         lim = r.get("限价")
         if lim not in (None, ""):
-            try: limv = float(str(lim).replace(",", ""))
+            try: limv = _num(lim)
             except Exception: print(f"BAD 限价不可解析: {name} {lim}"); bad += 1; continue
             cmpv = price if a.limit_type == "price" else amt
             if cmpv > limv: print(f"RISK 超限价({a.limit_type}): {name} {cmpv} > 限价 {limv}"); bad += 1

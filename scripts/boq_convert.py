@@ -25,9 +25,14 @@ def main():
     outdir = Path(a.outdir)
     outdir.mkdir(parents=True, exist_ok=True)
     stem = Path(a.file).stem
+    used = set()
     for name, state, rows in _xlsx_sheets(Path(a.file)):
         safe = "".join(c if c not in '/\\:*?"<>|' else "_" for c in name)
         out = outdir / f"{stem}_{safe}.csv"
+        n = 2
+        while out.name in used:  # A/B 与 A_B 清洗后同名不得互相覆盖
+            out = outdir / f"{stem}_{safe}_{n}.csv"; n += 1
+        used.add(out.name)
         formulas = hidden_rows = 0
         with open(out, "w", newline="", encoding="utf-8-sig") as fh:
             w = csv.writer(fh)

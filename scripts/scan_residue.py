@@ -19,8 +19,11 @@ def main():
     loc="?"; hits=0
     prange=None
     if a.pages:
-        m=re.match(r"(\d+)\s*[-—~]\s*(\d+)",a.pages)
-        if m: prange=(int(m.group(1)),int(m.group(2)))
+        m=re.fullmatch(r"(\d+)\s*[-—~]\s*(\d+)",a.pages.strip())
+        if not m or not (1<=int(m.group(1))<=int(m.group(2))):
+            ap.error(f"--pages 范围不合法: {a.pages!r}（须 起<=止，如 23-31；"
+                     "倒序范围会关闭全部暗标检查）")
+        prange=(int(m.group(1)),int(m.group(2)))
     for line in read_input(a.file).splitlines():
         m=MARKER.search(line)
         if m: loc=m.group(1)

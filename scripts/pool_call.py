@@ -53,7 +53,7 @@ import time
 # Runner executed on the router host. Payload arrives base64-embedded;
 # the key is read here and used here only.
 _RUNNER = r'''
-import base64, json, sys, time, urllib.request, urllib.error
+import base64, json, re, sys, time, urllib.request, urllib.error
 P = json.loads(base64.b64decode("__PAYLOAD__").decode("utf-8"))
 key = None
 with open(P["key_file"], encoding="utf-8") as f:
@@ -77,9 +77,11 @@ try:
                       "finish_reason": (d.get("choices") or [{}])[0].get("finish_reason"),
                       "usage": d.get("usage")}, ensure_ascii=False))
 except urllib.error.HTTPError as e:
+    err = e.read().decode("utf-8", "replace")[:500]
+    err = re.sub(r"(?i)(bearer\s+|api[_-]?key[\"']?\s*[:=]\s*[\"']?)[^\s\"']+",
+                 r"\1<redacted>", err)
     print(json.dumps({"status": e.code, "sec": round(time.time() - t0, 1),
-                      "error": e.read().decode("utf-8", "replace")[:500]},
-                     ensure_ascii=False))
+                      "error": err}, ensure_ascii=False))
 except Exception as e:
     print(json.dumps({"status": 0, "sec": round(time.time() - t0, 1),
                       "error": f"{type(e).__name__}: {e}"}, ensure_ascii=False))
@@ -196,7 +198,10 @@ def chat_with_tools(messages, tools, max_rounds=6, max_tokens=8000,
     trace = []
     for rnd in range(1, max_rounds + 1):
         res = chat(msgs, max_tokens=max_tokens, timeout=timeout)
-        kind, val = _parse_tool_reply(res["content"])
+        try:
+            kind, val = _parse_tool_reply(res["content"])
+        except (json.JSONDecodeError, ValueError):
+            kind, val = "bare", res["content"].strip()
         trace.append({"round": rnd, "sec": res.get("sec"), "kind": kind})
         if kind == "final":
             return {"answer": val, "trace": trace}
@@ -247,6 +252,12 @@ def tool_calc(args):
         if isinstance(n, ast.Constant) and isinstance(n.value, (int, float)):
             return n.value
         if isinstance(n, ast.BinOp) and type(n.op) in ops:
+            if isinstance(n.op, ast.Pow):
+                base, exp = ev(n.left), ev(n.right)
+                if abs(exp) > 1000 or (abs(base) > 1 and
+                                       abs(exp) * len(str(abs(base))) > 10000):
+                    raise ValueError("幂运算规模超限，拒绝（防 9**9**9 卡死）")
+                return base ** exp
             return ops[type(n.op)](ev(n.left), ev(n.right))
         if isinstance(n, ast.UnaryOp) and type(n.op) in ops:
             return ops[type(n.op)](ev(n.operand))

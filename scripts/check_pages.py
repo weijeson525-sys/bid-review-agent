@@ -8,6 +8,8 @@ def main():
     ap=argparse.ArgumentParser(); ap.add_argument("file"); ap.add_argument("--min-chars",type=int,default=20)
     a=ap.parse_args(); text=read_input(a.file)
     parts=re.split(r"\[\[(p\.\d+)\]\]",text); blank=[]
+    if len(parts)<3:
+        print("无 [[p.N]] 页码标记（DOCX¶坐标或未抽取），空白页未核，拒绝报平安",file=sys.stderr); return 2
     # v1.8.0: running footer/header lines repeated on >=5 pages do not
     # count as content (dark-bid blank page with only footer passed)
     from collections import Counter

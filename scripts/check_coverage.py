@@ -159,8 +159,10 @@ def uncovered_hits(hits, report, cats=None, legacy=False):
                 continue
         else:
             ok = False
+            id_re = re.compile(r"(?<![A-Za-z0-9_-])" + re.escape(h["id"])
+                               + r"(?![A-Za-z0-9_-])")
             for ln in lines:
-                if h["id"] in ln and len(ln.strip()) >= 20 and \
+                if id_re.search(ln) and len(ln.strip()) >= 20 and \
                         any(d in ln for d in DISPOSITION):
                     ok = True
                     break
@@ -186,12 +188,21 @@ def uncovered_hits(hits, report, cats=None, legacy=False):
 
 
 def main() -> int:
-    args = [a for a in sys.argv[1:] if not a.startswith("--")]
-    legacy = "--legacy" in sys.argv
+    argv = sys.argv[1:]
+    legacy = "--legacy" in argv
     cats = None
-    for a in sys.argv[1:]:
+    args = []
+    i = 0
+    while i < len(argv):
+        a = argv[i]
         if a.startswith("--categories="):
-            cats = set(a.split("=", 1)[1].split(","))
+            cats = {c for c in a.split("=", 1)[1].split(",") if c}
+        elif a == "--categories" and i + 1 < len(argv):
+            i += 1
+            cats = {c for c in argv[i].split(",") if c}
+        elif not a.startswith("--"):
+            args.append(a)
+        i += 1
     if any(a in ('-h', '--help') for a in sys.argv[1:]):
         print(__doc__)
         return 0
@@ -213,6 +224,10 @@ def main() -> int:
         return 2
     hits = [h for h in data["hits"]
             if cats is None or cats & set(_categories(h))]
+    if cats is not None and not hits:
+        print(f"covered 0/0 -- --categories {sorted(cats)} 未命中任何"
+              "类别（类别名写错会假满分），拒绝放行", file=sys.stderr)
+        return 2
     uncovered = uncovered_hits(data["hits"], report, cats=cats,
                                legacy=legacy)
     total = len(hits)

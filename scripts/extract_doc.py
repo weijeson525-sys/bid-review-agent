@@ -386,6 +386,18 @@ def main() -> int:
     ap.add_argument("-o", "--outdir")
     args = ap.parse_args()
     failed = False
+    if args.outdir:
+        _outs = {}
+        for name in args.files:
+            _o = (Path(args.outdir) / (Path(name).stem + ".txt")).resolve()
+            if _o == Path(name).resolve():
+                print(f"FAIL {name}: 输出会覆盖输入原件，拒绝", file=sys.stderr)
+                return 2
+            if _o in _outs:
+                print(f"FAIL {name}: 与 {_outs[_o]} 输出同名 {_o}，"
+                      "会互相覆盖，拒绝", file=sys.stderr)
+                return 2
+            _outs[_o] = name
     for name in args.files:
         path = Path(name)
         if not path.is_file():

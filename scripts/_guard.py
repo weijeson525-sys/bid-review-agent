@@ -13,7 +13,11 @@ def read_input(path: str, min_chars: int = 50) -> str:
         print(f"文件不存在: {path}", file=sys.stderr)
         sys.exit(2)
     text = p.read_text(encoding="utf-8", errors="replace")
-    body = "".join(text.split())
+    # coordinate markers ([[p.1]]/[[¶3]]/[[L50]]/[[文件:x]]...) are not
+    # body text: a file of markers alone must not pass the near-empty
+    # guard (code audit 2026-12-14)
+    import re as _re
+    body = "".join(_re.sub(r"\[\[[^\]]*\]\]", "", text).split())
     if len(body) < min_chars:
         print(f"输入近空（{len(body)} 字 < {min_chars}）: {path}；"
               "抽取可能失败/扫描件未OCR，拒绝报平安", file=sys.stderr)
