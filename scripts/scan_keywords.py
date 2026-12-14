@@ -7,7 +7,13 @@ reading alone; this scan produces a hit list that the review then
 has to account for line by line (see check_coverage.py).
 
 Categories: 废标判决/资格门槛/证明材料/时间节点/评分/实质性标记/判决动词/电子投标/承诺声明/程序救济/合同商务 (v1.6.0 词库扩容: 旧58词实测仅覆盖约18%判决行; 归一化跨行匹配治PDF断词; 同行全词记录不再break)
-Usage: scan_keywords.py EXTRACTED.txt [-o hits.json]
+Usage: scan_keywords.py EXTRACTED.txt [-o hits.json] [--raw]
+v1.8.0 noise governance (round-2 labelled sample: false positives
+38.6% -> 11.8%, zero true hits dropped in-sample): attribution fix
+(keyword wholly on next line no longer counts here; cross-line split
+words kept), title/form-label/TOC-line drops, weak-word context
+rules, exact-duplicate folding (dup count kept). --raw = pre-1.8.0
+behaviour. New files: spot-check dropped list before trusting.
 """
 import argparse
 import json
@@ -44,7 +50,7 @@ CATEGORIES = {
     "判决动词": ["不得", "必须", "应当", "禁止", "严禁", "视为", "放弃",
                  "失效", "没收", "不退还", "终止", "解除合同", "赔偿",
                  "违约金", "罚款", "列入", "承诺", "保证"],
-    "电子投标": ["加密", "电子签章", "数字证书", "CA签章", "CA证书", "企业CA", "个人CA", "上传", "平台",
+    "电子投标": ["加密", "电子签章", "数字证书", "CA", "上传", "平台",
                  "投标管家", "电子投标", "纸质文件", "密封", "正本",
                  "副本", "份数", "签字", "盖章", "骑缝章"],
     "承诺声明": ["承诺函", "声明函", "承诺书", "声明书", "虚假", "弄虚作假"],
@@ -65,8 +71,76 @@ def _norm(s: str) -> str:
     return WS.sub("", s)
 
 
-def scan(text: str) -> list[dict]:
+WS = re.compile(r"\s+")
+
+
+def _norm(s: str) -> str:
+    return WS.sub("", s)
+
+
+CONSEQ = ["无效","不得","必须","不允许","拒绝","否决","满分","不得分",
+          "不予","禁止","严禁","否则","不组织","不召开","自行踏勘","无需"]
+HEADING = re.compile(r"^(第[一二三四五六七八九十\d]+[章节条部分篇]|"
+                     r"[一二三四五六七八九十]+、|（[一二三四五六七八九十\d]+）|"
+                     r"\d+(\.\d+)*[、.．]?)\s*[^\d。；：]{2,20}$")
+FORMTITLE = re.compile(r"^[^。；：]{2,16}(表|函|书|证明|声明|承诺|协议书|一览表)"
+                       r"(（[^）]{1,6}）)?$")
+LABEL = re.compile(r"(签字|签章|盖章|公章|法人代表|委托代理人|投标人|响应人|"
+                   r"名称|日期|职称|电话)[^。；]{0,12}[:：]?\s*$")
+
+
+def _crossing(own, nxt, kw):
+    return any(own.endswith(kw[:k]) and nxt.startswith(kw[k:])
+               for k in range(1, len(kw)))
+
+
+def drop_reason(cat, kw, line, nxt_line):
+    """Noise filter; None = keep. Rules from round-2 labelled sample."""
+    own, nxt = _norm(line), _norm(nxt_line)
+    if kw not in own and not _crossing(own, nxt, kw):
+        return "下一行归属"
+    t = line.strip()
+    if re.search(r"\.{4,}|…{3,}", t) and len(own) < 60:
+        return "目录行"
+    if kw == "平台" and re.search(
+            r"(宣传|微信|融资|交流|展示)平台|系指.*平台|平台.*系指", own):
+        return "平台非投标语境"
+    if cat == "判决动词" and kw == "保证" and re.search(r"质量保证|保证金", own) \
+            and not re.search(r"保证(?!金)", own.replace("质量保证", "")):
+        return "保证名词化"
+    if kw == "验收" and "验收规范" in own and re.search(r"GB|JGJ|规范\s*$", own):
+        return "验收规范清单"
+    if kw == "培训" and re.search(r"培训(资料|手册)", own):
+        return "培训资料"
+    if kw == "保险" and re.search(
+            r"社会保险|养老保险|保险机构|统筹保险金|保险、利润|运输、保险", own) \
+            and not re.search(r"购买.{0,12}保险|责任保险|投保", own):
+        return "保险非投保要求"
+    if kw == "营业执照" and "电子营业执照" in own and re.search(
+            r"系统|平台|手册|扫码|登录", own):
+        return "电子营业执照系统名"
+    if cat == "证明材料" and kw == "中标通知书" and not re.search(
+            r"附|提供|复印件|扫描件", own):
+        return "中标通知书误分类"
+    if kw == "分包" and not re.search(r"(?<!划)分包(?!件)", own):
+        return "分包跨词"
+    if kw == "核心产品" and "不适用" in own:
+        return "核心产品不适用"
+    if cat == "证明材料" and kw == "职称" and not re.search(
+            r"具有|须|高级|中级|工程师|要求", own):
+        return "职称表头"
+    if not (cat == "实质性标记" and ("★" in own or "▲" in own)):
+        if len(own) <= 24 and not any(c in own for c in CONSEQ) \
+                and not re.search(r"得\d+(\.\d+)?分|满分", own):
+            if HEADING.match(t) or FORMTITLE.match(own) or \
+                    (len(own) <= 20 and LABEL.search(t) and "。" not in t):
+                return "标题/表单标签"
+    return None
+
+
+def scan(text: str, raw_mode: bool = False) -> list[dict]:
     hits = []
+    dropped = {}
     location = "?"
     lines = text.splitlines()
     for i, line in enumerate(lines):
@@ -74,33 +148,57 @@ def scan(text: str) -> list[dict]:
         if m:
             location = m.group(1)
         own = _norm(line)
-        if len(own) < 4:  # v1.7.0 空行/碎行命中是假阳性大头(抽样22-40%)
+        if len(own) < 4:
             continue
-        joined = own + (_norm(lines[i + 1]) if i + 1 < len(lines) else "")
+        nxt = lines[i + 1] if i + 1 < len(lines) else ""
+        joined = own + _norm(nxt)
         for cat, words in CATEGORIES.items():
             matched = [w for w in words
                        if w in own or (len(w) >= 3 and w in joined)]
-            if matched:
-                hits.append({
-                    "id": f"H{len(hits)+1:04d}",
-                    "category": cat,
-                    "keyword": matched[0],
-                    "keywords": matched,
-                    "location": location,
-                    "line": i + 1,
-                    "text": line.strip()[:200],
-                })
-    return hits
+            if not matched:
+                continue
+            if not raw_mode:
+                kept = [w for w in matched
+                        if drop_reason(cat, w, line, nxt) is None]
+                if not kept:
+                    r = drop_reason(cat, matched[0], line, nxt)
+                    dropped[r] = dropped.get(r, 0) + 1
+                    continue
+                matched = kept
+            hits.append({
+                "id": f"H{len(hits)+1:04d}",
+                "category": cat,
+                "keyword": matched[0],
+                "keywords": matched,
+                "location": location,
+                "line": i + 1,
+                "text": line.strip()[:200],
+            })
+    scan.dropped = dropped
+    if raw_mode:
+        return hits
+    seen, folded = {}, []
+    for h in hits:
+        k = (h["category"], _norm(h["text"]))
+        if k in seen:
+            seen[k]["dup"] = seen[k].get("dup", 1) + 1
+        else:
+            seen[k] = h
+            folded.append(h)
+    for i, h in enumerate(folded, 1):
+        h["id"] = f"H{i:04d}"
+    return folded
 
 
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("file")
     ap.add_argument("-o", "--out")
+    ap.add_argument("--raw", action="store_true", help="pre-1.8.0 no filtering")
     args = ap.parse_args()
     text = read_input(args.file)
-    hits = scan(text)
-    payload = {"source": args.file, "total": len(hits), "hits": hits}
+    hits = scan(text, raw_mode=args.raw)
+    payload = {"source": args.file, "total": len(hits), "dropped": getattr(scan, "dropped", {}), "hits": hits}
     out = json.dumps(payload, ensure_ascii=False, indent=1)
     if args.out:
         Path(args.out).write_text(out, encoding="utf-8")

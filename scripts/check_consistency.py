@@ -24,7 +24,7 @@ def main():
     ap.add_argument("file"); ap.add_argument("--limit", type=float)
     ap.add_argument("--duration", type=int); ap.add_argument("--validity", type=int)
     ap.add_argument("--project-no")
-    a = ap.parse_args(); lines = read_input(a.file).splitlines(); bad = 0
+    a = ap.parse_args(); lines = [re.sub(r"\s+", " ", l) for l in read_input(a.file).splitlines()]; bad = 0
     def flag(msg):
         nonlocal bad; print("RISK " + msg); bad += 1
     totals = collect(lines, r"(?:投标总报价|投标总价|总报价|投标报价|总价)[^\d]{0,12}([\d,]+(?:\.\d+)?)")
@@ -41,8 +41,8 @@ def main():
     if len(dvals) > 1: flag(f"工期多处不一致: {sorted(dvals)} 证据 {durs}")
     if a.duration and dvals and max(dvals) > a.duration:
         flag(f"工期超要求: {max(dvals)} > {a.duration} 日历天")
-    vals_v = collect(lines, r"(?:投标有效期|响应有效期)[^\d]{0,10}(\d+)\s*(?:日历天|天)")
-    vvals = {int(v) for v, _, _ in vals_v}
+    vals_v = collect(lines, r"(?:投标有效期|响应有效期|有效期)[\s\S]{0,30}?(\d+)\s*(?:日历天|天)")
+    vvals = {int(v) for v, _, _ in vals_v if int(v) <= 1000}
     if len(vvals) > 1: flag(f"有效期多处不一致: {sorted(vvals)}")
     if a.validity and vvals and min(vvals) < a.validity:
         flag(f"有效期不足: {min(vvals)} < 要求 {a.validity} 天")
@@ -52,10 +52,27 @@ def main():
         if wrong: flag(f"项目编号不一致: 应为 {a.project_no}, 发现 {wrong}")
     names = collect(lines, r"投标人(?:名称)?(?:（盖章）)?[：:]\s*([\u4e00-\u9fff]{4,30}?(?:有限责任公司|有限公司|集团|研究院|设计院))")
     nvals = {v for v, _, _ in names}
-    if len(nvals) > 1: flag(f"投标人名称不一致: {sorted(nvals)}")
-    certs = collect(lines, r"(?:注册编号|证书编号)[：:\s]*([A-Za-z\u4e00-\u9fff]{0,2}\s?\d{8,})")
-    cvals = {v for v, _, _ in certs}
+    # v1.8.0: consortium of 2 is not a name inconsistency (round-2 FP)
+    if len(nvals) > 1 and not (len(nvals) == 2 and "联合体" in "\n".join(lines)):
+        flag(f"投标人名称不一致: {sorted(nvals)}")
+    certs = collect(lines, r"(?:注册编号|证书编号)[：:\s]*([A-Za-z0-9\u4e00-\u9fff-]{6,})")
+    cvals = {v.strip("-") for v, _, _ in certs}
     if len(cvals) > 1: flag(f"证书编号多处不一致: {sorted(cvals)} 证据 {certs}")
+    # v1.8.0 round-2 buried mines: discount-rate uniqueness, validity
+    # in appendix tables (wider window), near-duplicate credit codes
+    rates = collect(lines, r"(?:优惠(?:（下浮）)?率|下浮率)[：:\s]*(\d+(?:\.\d+)?)\s*%")
+    rvals = {float(v) for v, _, _ in rates}
+    if len(rvals) > 1: flag(f"优惠率不唯一: {sorted(rvals)} 证据 {rates}")
+    certnos = collect(lines, r"(\d{4}-\d{3,4})\s*号")
+    cnvals = {v for v, _, _ in certnos}
+    if len(cnvals) > 1: flag(f"证书编号(年份-序号)多处不一致: {sorted(cnvals)} 证据 {certnos}")
+    codes = collect(lines, r"([0-9A-Z]{18})")
+    cset = sorted({v for v, _, _ in codes})
+    for i in range(len(cset)):
+        for j in range(i + 1, len(cset)):
+            diff = sum(1 for x, y in zip(cset[i], cset[j]) if x != y)
+            if diff == 1:
+                flag(f"统一社会信用代码一位之差: {cset[i]} vs {cset[j]}")
     print(f"consistency issues: {bad}")
     return 2 if bad else 0
 if __name__ == "__main__": sys.exit(main())

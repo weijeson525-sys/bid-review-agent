@@ -6,7 +6,9 @@ classifies by nearby keywords （有效期/截止/开标/签发/到期/工期）
 and with --deadline flags validity dates that expire before it.
 Deterministic aid only; the reviewer still reads context.
 
-Usage: check_dates.py EXTRACTED.txt [--deadline 2027-01-10]
+Usage: check_dates.py EXTRACTED.txt [--deadline 2027-01-10] [--since 2022-01-01]
+v1.8.0: --since flags 合同签订 dates before the qualification window;
+survey/踏勘 dates after deadline flagged (time-travel evidence).
 Exit 2 when a flagged risk is found.
 """
 import argparse
@@ -33,8 +35,10 @@ def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("file")
     ap.add_argument("--deadline", help="投标截止日 YYYY-MM-DD")
+    ap.add_argument("--since", help="业绩/资格起始日 YYYY-MM-DD")
     args = ap.parse_args()
     deadline = date.fromisoformat(args.deadline) if args.deadline else None
+    since = date.fromisoformat(args.since) if args.since else None
     risks = 0
     loc = "?"
     # 标题常与日期分行，表格里甚至在日期下一行（真实招标实测：
@@ -57,6 +61,13 @@ def main() -> int:
             flag = ""
             if deadline and kind == "有效期至" and dt < deadline:
                 flag = f"  <-- RISK 有效期早于投标截止 {deadline}"
+                risks += 1
+            if deadline and dt > deadline and any(
+                    w in line for w in ("调查", "踏勘", "现场勘查")):
+                flag += f"  <-- RISK 调查/踏勘日期晚于投标截止 {deadline}"
+                risks += 1
+            if since and dt < since and "合同签订" in ctx:
+                flag += f"  <-- RISK 合同签订早于资格起始 {since}"
                 risks += 1
             print(f"{dt} [{kind}] @{loc}: {line.strip()[:70]}{flag}")
     print(f"risks: {risks}")

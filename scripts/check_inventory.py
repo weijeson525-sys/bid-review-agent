@@ -1,37 +1,31 @@
 #!/usr/bin/env python3
 """全量清点护栏: chapters / ★▲ / numbers / attachments / contradictions.
 
-Born from the 2026-12-14 leak audit: two real tenders were "reviewed"
-while whole chapters (contract ~145pp, procurement needs 29pp) went
-unmentioned, ▲ proof-material items were never listed, and key
-numbers (payment ratios, penalty rates, relative deadlines) were
-missed. This script inventories what MUST be accounted for:
-
-1. Chapters (第X章 headings + page spans) — with --report, any chapter
-   whose page range is never cited in the report is flagged.
-2. ★/▲ every occurrence with context (proof-material demands).
-3. Numbers with units: money / % / ‰ / days / workdays / minutes / 分.
-4. Attachment references (详见附件/附件X) — missing-attachment check.
-5. Contradiction patterns: 以…为准 / 副本…份 / …日内签订 (parallel list).
-
+v1.8.0 fixes (round-2 tests): DOCX [[¶N]] coordinates now inventoried
+(previously all-zero fake pass on every DOCX); 第X部分/篇/卷 chapter
+forms recognized (陕西磋商 0 chapters); zero chapters exits 2 (guard
+blind, manual chapter check required) instead of silent pass; TOC
+chapter titles reconciled against body headings; heading repeated on
+>5 pages flagged as running header; ★▲ truncation stated; year/clause
+number noise filtered.
 Usage: check_inventory.py EXTRACTED.txt [--report REPORT.md] [-o out.md]
-Exit 2 if --report given and some chapter is uncited.
+Exit 2: --report chapter uncited, or 0 chapters recognized.
 """
 import argparse
 import re
 import sys
+from collections import Counter
 from pathlib import Path
 from _guard import read_input
 
-MARKER = re.compile(r"\[\[p\.(\d+)\]\]")
-CHAPTER = re.compile(r"第([一二三四五六七八九十\d]+)章\s*([^\n。．.]{2,30})")
-# real headings are standalone short lines; cross-references
-# (按第七章“投标文件格式”的要求填写…) must not become chapters
+MARKER = re.compile(r"\[\[(p\.(\d+)|¶(\d+)|L(\d+)|表:[^\]]+)\]\]")
+CHAP_WORD = r"(?:章|部分|篇|卷)"
+CHAPTER_ANY = re.compile(rf"第([一二三四五六七八九十\d]+){CHAP_WORD}\s*([^\n。．.]{{2,30}})")
 HEADING = re.compile(
-    r"^第([一二三四五六七八九十\d]+)章\s*([^\s，。；：、“”《》]{2,20})"
-    r"(?:（[^）]{0,15}）)?\s*$")
+    rf"^第([一二三四五六七八九十\d]+)({CHAP_WORD})\s*"
+    rf"([^\s，。；：、“”《》]{{2,20}})(?:（[^）]{{0,15}}）)?\s*$")
 NUM = re.compile(
-    r"(\d+(?:\.\d+)?\s*(?:万元|亿元|元|%|‰|个?工作日|日历天|天|个月|年|"
+    r"(\d+(?:\.\d+)?\s*(?:万元|亿元|元|%|‰|个?工作日|日历天|天|个月|"
     r"分钟|小时|分|份|项|米|平方米|㎡))")
 ATTACH = re.compile(r"(详见附件[^\s，。；]*|附件[一二三四五六七八九十\d]+[^\s，。；]*)")
 CONTRA = [re.compile(r"以[^，。；]{2,20}为准"),
@@ -39,19 +33,28 @@ CONTRA = [re.compile(r"以[^，。；]{2,20}为准"),
           re.compile(r"\d+\s*(?:个?工作日|天)内(?:签订|签署|提交|答复)")]
 
 
-def pages_of(text):
-    pages, cur, buf = {}, 0, []
+def units_of(text):
+    """Return (unit_label, {int: text}) for p./¶/L coordinates."""
+    label, units, cur, buf = "p.", {}, None, []
     for line in text.splitlines():
         m = MARKER.search(line)
+        num = None
         if m:
-            if cur:
-                pages[cur] = "\n".join(buf)
-            cur, buf = int(m.group(1)), []
+            if m.group(2):
+                label, num = "p.", int(m.group(2))
+            elif m.group(3):
+                label, num = "¶", int(m.group(3))
+            elif m.group(4):
+                label, num = "L", int(m.group(4))
+        if num is not None:
+            if cur is not None:
+                units[cur] = "\n".join(buf)
+            cur, buf = num, [MARKER.sub("", line).strip()]
         else:
             buf.append(line)
-    if cur:
-        pages[cur] = "\n".join(buf)
-    return pages
+    if cur is not None:
+        units[cur] = "\n".join(buf)
+    return label, units
 
 
 def main() -> int:
@@ -61,103 +64,160 @@ def main() -> int:
     ap.add_argument("-o", "--out")
     args = ap.parse_args()
     text = read_input(args.file)
-    pages = pages_of(text)
-    maxp = max(pages) if pages else 0
-    out = [f"# 清点清单 {args.file}（{maxp} 页，{len(text)} 字）", ""]
+    label, units = units_of(text)
+    maxu = max(units) if units else 0
+    unit_name = {"p.": "页", "¶": "段", "L": "行"}[label]
+    out = [f"# 清点清单 {args.file}（{maxu} {unit_name}，{len(text)} 字）", ""]
+    if not units:
+        out.append("⚠️ 无 p./¶/L 坐标标记，清点护栏失效，须人工逐章核")
+        print("\n".join(out))
+        print("INVENTORY BLIND: no location markers", file=sys.stderr)
+        return 2
 
-    # 1 chapters: first occurrence page per chapter title (skip TOC page:
-    # TOC lists all chapters on one page; take occurrences after it)
-    toc_page = None
-    for p in sorted(pages):
-        if "目" in pages[p] and "录" in pages[p] and \
-                len(CHAPTER.findall(pages[p])) >= 3:
-            toc_page = p
+    # TOC page/unit: lists >=3 chapters
+    toc_unit, toc_titles = None, []
+    for u in sorted(units):
+        if "目" in units[u] and "录" in units[u] and \
+                len(CHAPTER_ANY.findall(units[u])) >= 3:
+            toc_unit = u
+            toc_titles = [f"第{a}{b}" for a, b in
+                          re.findall(rf"第([一二三四五六七八九十\d]+)"
+                                     rf"({CHAP_WORD})", units[u])]
             break
-    chapters = {}
-    for p in sorted(pages):
-        if toc_page and p <= toc_page:
+    chapters, occurrences = {}, Counter()
+    occ_list = []
+    for u in sorted(units):
+        if toc_unit is not None and label == "p." and u <= toc_unit:
             continue
-        for line in pages[p].splitlines():
-            m = HEADING.match(line.strip())
+        for line in units[u].splitlines():
+            m = HEADING.match(line.strip().strip("|").strip())
             if m:
-                key = f"第{m.group(1)}章 {m.group(2).strip()}"
-                chapters.setdefault(key, p)
+                key = f"第{m.group(1)}{m.group(2)} {m.group(3).strip()}"
+                occ_list.append((key, u))
+                occurrences[key] += 1
+    # DOCX TOC: >=3 chapter headings clustered within 15 paragraphs are
+    # table-of-contents entries, not chapter starts; drop those firsts.
+    if label == "¶" and len(occ_list) >= 3:
+        starts = [u for _, u in occ_list]
+        drop = set()
+        run = [0]
+        for i in range(1, len(occ_list) + 1):
+            if i < len(occ_list) and starts[i] - starts[i - 1] <= 2:
+                run.append(i)
+            else:
+                if len(run) >= 3:
+                    drop.update(run)
+                    break
+                run = [i] if i < len(occ_list) else []
+        if drop:
+            # a heading repeated inside the cluster: later one is body
+            last = {}
+            for j in sorted(drop):
+                last[occ_list[j][0]] = j
+            keep = {j for k, j in last.items()
+                    if sum(1 for jj in drop if occ_list[jj][0] == k) > 1}
+            occ_list = [o for j, o in enumerate(occ_list)
+                        if j not in drop or j in keep]
+    for key, u in occ_list:
+        chapters.setdefault(key, u)
     ordered = sorted(chapters.items(), key=lambda kv: kv[1])
-    # v1.7.0: 嵌套/重复章标题(合同内第一章总则等)会造成p.23-p.22零页跨度;
-    # 同页多章只保留首个, 跨度<=0的丢弃并计数
-    seen_pages, deduped, dropped = set(), [], 0
+    seen, deduped, dropped = set(), [], 0
     for title, start in ordered:
-        if start in seen_pages:
-            dropped += 1; continue
-        seen_pages.add(start); deduped.append((title, start))
+        if start in seen:
+            dropped += 1
+            continue
+        seen.add(start)
+        deduped.append((title, start))
     ordered = deduped
-    if dropped: out.append(f"（同页重复/嵌套章标题已合并 {dropped} 个）")
+    if dropped:
+        out.append(f"（同{unit_name}重复/嵌套章标题已合并 {dropped} 个）")
+    for title, c in occurrences.items():
+        if c > 5:
+            out.append(f"⚠️ 章标题「{title}」出现{c}次（疑页眉逐页重复，"
+                       "跨度以首次出现计，须人工核真实章首）")
+    # TOC reconciliation
+    body_keys = {re.match(rf"(第[一二三四五六七八九十\d]+{CHAP_WORD})",
+                          t).group(1) for t in chapters}
+    missing_toc = sorted(set(toc_titles) - body_keys)
+    if missing_toc:
+        out.append(f"⚠️ 目录有、正文未认到章首: {missing_toc}（须人工定位）")
     out.append("## 章节覆盖")
-    report = Path(args.report).read_text(encoding="utf-8",
-                                         errors="replace") \
+    report = Path(args.report).read_text(encoding="utf-8", errors="replace") \
         if args.report else ""
-    cited = set(int(x) for x in re.findall(r"p\.(\d+)", report))
+    if label == "p.":
+        cited = set(int(x) for x in re.findall(r"p\.(\d+)", report))
+        for a, b in re.findall(r"p\.(\d+)\s*[-—~]\s*p?\.?(\d+)", report):
+            if int(b) - int(a) <= 200:
+                cited.update(range(int(a), int(b) + 1))
+    else:
+        cited = set(int(x) for x in re.findall(r"¶(\d+)", report))
     uncited = []
     for i, (title, start) in enumerate(ordered):
-        end = ordered[i + 1][1] - 1 if i + 1 < len(ordered) else maxp
+        end = ordered[i + 1][1] - 1 if i + 1 < len(ordered) else maxu
         span = range(start, end + 1)
-        hits = [p for p in span if p in cited]
+        hits = [u for u in span if u in cited]
         flag = ""
         if args.report and not hits and end - start >= 2:
-            flag = " ⚠️ 报告未引用本章任何页"
+            flag = f" ⚠️ 报告未引用本章任何{unit_name}"
             uncited.append(title)
         elif args.report and end - start + 1 >= 10 and \
                 len(hits) / (end - start + 1) < 0.1:
             flag = " ⚠️ 本章引用密度<10%，疑似整章跳过"
             uncited.append(title)
-        out.append(f"- {title}：p.{start}-p.{end}（{end-start+1} 页）"
-                   f"报告引用 {len(hits)} 页{flag}")
+        out.append(f"- {title}：{label}{start}-{label}{end}"
+                   f"（{end-start+1} {unit_name}）报告引用 {len(hits)} "
+                   f"{unit_name}{flag}")
+    if not ordered:
+        out.append("⚠️ 0 章节识别：清点护栏对本文件失效（分章形式未认/"
+                   "无章标题），须人工逐章列目录核对，不许报护栏通过")
     out.append("")
 
-    # 2 star/triangle
     out.append("## ★▲ 逐条清点")
     for sym in "★▲":
         occ = []
-        for p in sorted(pages):
-            for line in pages[p].splitlines():
+        for u in sorted(units):
+            for line in units[u].splitlines():
                 if sym in line and len(line.strip()) > 2:
-                    occ.append((p, line.strip()[:120]))
-        out.append(f"- {sym} 共 {len(occ)} 处")
-        for p, line in occ[:60]:
-            out.append(f"  - p.{p}: {line}")
+                    occ.append((u, line.strip()[:120]))
+        trunc = f"（仅列前60，共{len(occ)}）" if len(occ) > 60 else ""
+        out.append(f"- {sym} 共 {len(occ)} 处{trunc}")
+        for u, line in occ[:60]:
+            out.append(f"  - {label}{u}: {line}")
     out.append("")
 
-    # 3 numbers
     out.append("## 数字清点（带单位，top 频次）")
-    from collections import Counter
     nums = Counter()
-    for p in sorted(pages):
-        for m in NUM.findall(pages[p]):
-            nums[re.sub(r"\s+", "", m)] += 1
+    for u in sorted(units):
+        for m in NUM.findall(units[u]):
+            key = re.sub(r"\s+", "", m)
+            if re.fullmatch(r"\d+\.\d+(项|分)", key):  # clause numbers
+                continue
+            if re.fullmatch(r"(19|20)\d\d分", key):  # clock/year noise
+                continue
+            nums[key] += 1
     out.append(f"- 不同数字 {len(nums)} 个，总出现 {sum(nums.values())} 次")
     for n, c in nums.most_common(50):
         out.append(f"  - {n} ×{c}")
     out.append("")
 
-    # 4 attachments
     out.append("## 附件指向")
     att = Counter()
-    for p in sorted(pages):
-        for m in ATTACH.findall(pages[p]):
+    for u in sorted(units):
+        for m in ATTACH.findall(units[u]):
             att[m] += 1
     for a, c in att.most_common(30):
         out.append(f"- {a} ×{c}")
     out.append("")
 
-    # 5 contradictions
     out.append("## 矛盾点候选（同义规则多处表述，人工并列核对）")
     for pat in CONTRA:
-        seen = {}
-        for p in sorted(pages):
-            for m in pat.findall(pages[p]):
-                seen.setdefault(re.sub(r"\s+", "", m), []).append(p)
-        for phrase, ps in sorted(seen.items()):
-            out.append(f"- 「{phrase}」p.{','.join(map(str, ps[:8]))}")
+        seen2 = {}
+        for u in sorted(units):
+            for m in pat.findall(units[u]):
+                seen2.setdefault(re.sub(r"\s+", "", m), []).append(u)
+        for phrase, us in sorted(seen2.items()):
+            out.append(f"- 「{phrase}」{label}"
+                       f"{','.join(map(str, us[:8]))}")
     result = "\n".join(out)
     if args.out:
         Path(args.out).write_text(result, encoding="utf-8")
@@ -166,6 +226,14 @@ def main() -> int:
         print(result)
     if uncited:
         print(f"UNCITED CHAPTERS: {uncited}", file=sys.stderr)
+        return 2
+    if not ordered:
+        print("ZERO CHAPTERS: inventory guard blind, manual check required",
+              file=sys.stderr)
+        return 2
+    if missing_toc:
+        print(f"TOC CHAPTERS NOT FOUND IN BODY: {missing_toc}",
+              file=sys.stderr)
         return 2
     return 0
 

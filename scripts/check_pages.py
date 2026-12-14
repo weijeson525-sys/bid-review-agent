@@ -8,9 +8,24 @@ def main():
     ap=argparse.ArgumentParser(); ap.add_argument("file"); ap.add_argument("--min-chars",type=int,default=20)
     a=ap.parse_args(); text=read_input(a.file)
     parts=re.split(r"\[\[(p\.\d+)\]\]",text); blank=[]
+    # v1.8.0: running footer/header lines repeated on >=5 pages do not
+    # count as content (dark-bid blank page with only footer passed)
+    from collections import Counter
+    line_pages=Counter()
+    pages=[]
     for i in range(1,len(parts)-1,2):
-        body=re.sub(r"\s+","",parts[i+1])
-        if len(body)<a.min_chars: blank.append((parts[i],len(body)))
+        ls=[re.sub(r"\s+","",l) for l in parts[i+1].splitlines() if l.strip()]
+        pages.append((parts[i],ls))
+        for l in set(ls): line_pages[re.sub(r"\d+","#",l)]+=1
+    repeated={l for l,c in line_pages.items() if c>=5 and len(l)<80}
+    for loc,ls in pages:
+        body="".join(l for l in ls if re.sub(r"\d+","#",l) not in repeated)
+        # page-number-only footer variants: strip trailing digits match
+        if len(body)>=a.min_chars and len(body)<80:
+            stripped=re.sub(r"第\d+页|\d+$","",body)
+            if any(re.sub(r"第\d+页|\d+$","",r)==stripped for r in repeated):
+                body=stripped if len(stripped)<a.min_chars else body
+        if len(body)<a.min_chars: blank.append((loc,len(body)))
     for loc,n in blank: print(f"BLANK {loc}: 仅 {n} 字（空白页/扫描页/缺页，人工确认）")
     print(f"blank pages: {len(blank)}"); return 2 if blank else 0
 if __name__=='__main__': sys.exit(main())
