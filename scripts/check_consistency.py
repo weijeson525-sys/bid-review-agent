@@ -27,11 +27,15 @@ def main():
     a = ap.parse_args(); lines = [re.sub(r"\s+", " ", l) for l in read_input(a.file).splitlines()]; bad = 0
     def flag(msg):
         nonlocal bad; print("RISK " + msg); bad += 1
-    totals = collect(lines, r"(?:投标总报价|投标总价|总报价|投标报价|总价)[^\d]{0,12}([\d,]+(?:\.\d+)?)")
+    totals = collect(lines, r"(?:投标总报价|投标总价|总报价|投标报价|总价)[^\d，。；]{0,12}([\d,]+(?:\.\d+)?)\s*(?:万元|元)")
     vals = {float(v.replace(",", "")) for v, _, _ in totals}
     if len(vals) > 1: flag(f"总价不唯一: {sorted(vals)} 证据 {totals}")
     if a.limit and vals and max(vals) > a.limit:
         flag(f"超最高限价: {max(vals):,.2f} > {a.limit:,.2f}")
+    subs = collect(lines, r"分项(?:报价)?(?:汇总|合计)[^\d，。；]{0,10}([\d,]+(?:\.\d+)?)\s*(?:万元|元)")
+    for v, loc, _e in subs:
+        if vals and float(v.replace(",", "")) not in vals:
+            flag(f"分项汇总 {v} != 总价 {sorted(vals)}")
     fees = collect(lines, r"[\u4e00-\u9fff]{2,8}费[：:]\s*([\d,]+(?:\.\d+)?)\s*元")
     part_vals = [float(v.replace(",", "")) for v, _, _ in fees]
     if len(part_vals) >= 2 and vals and abs(sum(part_vals) - min(vals)) > 0.01 and abs(sum(part_vals) - max(vals)) > 0.01:
@@ -56,8 +60,13 @@ def main():
     if len(nvals) > 1 and not (len(nvals) == 2 and "联合体" in "\n".join(lines)):
         flag(f"投标人名称不一致: {sorted(nvals)}")
     certs = collect(lines, r"(?:注册编号|证书编号)[：:\s]*([A-Za-z0-9\u4e00-\u9fff-]{6,})")
-    cvals = {v.strip("-") for v, _, _ in certs}
-    if len(cvals) > 1: flag(f"证书编号多处不一致: {sorted(cvals)} 证据 {certs}")
+    # only compare same-shape numbers (different cert types are not a conflict)
+    from collections import defaultdict as _dd
+    _groups = _dd(set)
+    for v, _, _ in certs:
+        v = v.strip("-"); _groups[(len(v), v[:1].isdigit())].add(v)
+    for _k, cvals in _groups.items():
+        if len(cvals) > 1: flag(f"证书编号多处不一致: {sorted(cvals)}")
     # v1.8.0 round-2 buried mines: discount-rate uniqueness, validity
     # in appendix tables (wider window), near-duplicate credit codes
     rates = collect(lines, r"(?:优惠(?:（下浮）)?率|下浮率)[：:\s]*(\d+(?:\.\d+)?)\s*%")
@@ -73,6 +82,32 @@ def main():
             diff = sum(1 for x, y in zip(cset[i], cset[j]) if x != y)
             if diff == 1:
                 flag(f"统一社会信用代码一位之差: {cset[i]} vs {cset[j]}")
+    # v1.9.0 spiral round-3 (pool-mined 口径互核, script 1/12):
+    # generic multi-value cross-section checks
+    def multi(label, pat, conv=str):
+        hits = collect(lines, pat)
+        vs = {conv(v) for v, _, _ in hits}
+        if len(vs) > 1:
+            flag(f"{label}多处不一致: {sorted(vs, key=str)} 证据 {hits[:6]}")
+        return vs
+    multi("质保期(年)", r"质保(?:期)?[^\d]{0,8}(\d+)\s*年", int)
+    multi("故障响应(小时)", r"(?:故障|售后|响应)[^\d]{0,12}(\d+)\s*小时", int)
+    multi("团队人数", r"(?:项目团队|团队配置|投入人员|项目组)[^\d]{0,10}(\d+)\s*人", int)
+    multi("保证金(元)", r"(?:投标保证金|保证金)[^\d]{0,10}([\d,]+(?:\.\d+)?)\s*元",
+          lambda v: float(v.replace(",", "")))
+    multi("资质等级", r"(?:专业承包|施工总承包|设计资质|资质等级)[^\u4e00-\u9fff]{0,4}([一二三四五六]级|甲级|乙级|丙级|壹级|贰级)")
+    multi("法定代表人", r"法定代表人(?:姓名)?[：:]\s*([\u4e00-\u9fff]{2,4})(?:\s|，|。|（|$)")
+    multi("项目负责人", r"项目负责人(?:姓名)?[：:\s]*([\u4e00-\u9fff]{2,4})(?:\s|，|。|（|$)")
+    # placeholder credit code / masked identifiers
+    ph = collect(lines, r"([0-9A-Z]*X{3,}[0-9A-Z]*)")
+    if ph: flag(f"标识占位符未填: {[v for v,_,_ in ph]}")
+    # near-duplicate long numbers (cert/contract numbers one digit off)
+    longs = sorted({v for v, _, _ in collect(lines, r"(\d{12,18})")})
+    for i in range(len(longs)):
+        for j in range(i + 1, len(longs)):
+            if len(longs[i]) == len(longs[j]) and \
+               sum(1 for x, y in zip(longs[i], longs[j]) if x != y) == 1:
+                flag(f"长编号一位之差: {longs[i]} vs {longs[j]}")
     print(f"consistency issues: {bad}")
     return 2 if bad else 0
 if __name__ == "__main__": sys.exit(main())
