@@ -32,3 +32,16 @@ GitHub 同类项目调研结论：**方法吸收、代码自研**。下列项目
 | Loopio | 海外 RFP 响应库，年合同约 $2.4 万量级 | 响应素材库复用（本地素材索引） |
 
 落点：`scripts/dedup_check.py`、`scripts/diff_versions.py`、SKILL 红黄绿/四角色/差异化。
+
+## W02 增强器借鉴（2026-12-14）
+
+老板指示拉仓借鉴 2 号增强器。核查：525 账号无独立 booster 仓；
+私仓 muse-fleet-system 本体仅 README+1 文档，完整包在 Release
+fleet-snapshot-v1.0.0.zip，其中 booster_bridge.py 是桥接封装层
+（自述「将 W02 性能增强器封装为 OpenAI 兼容服务」，子进程调外部
+booster_client.py），**原版本体不在包内**；全包无投标/审标场景
+编排证据（「标书」仅 1 处为 PDF 触发词）。故只迁移其通用机制：
+确定性验证车道、双路一致门控、提示家族多样性、经验记忆层
+（注入+候选回写不自动准入）、完成门、失败显式化。落点见
+SKILL.md「多路复查与确定性车道」与 scripts/check_consistency.py、
+scripts/_guard.py。舰队私有细节未进本仓。

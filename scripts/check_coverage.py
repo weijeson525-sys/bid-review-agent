@@ -29,9 +29,14 @@ def main() -> int:
     for a in sys.argv[1:]:
         if a.startswith("--categories="):
             cats = set(a.split("=", 1)[1].split(","))
+    if any(a in ('-h','--help') for a in sys.argv[1:]):
+        print(__doc__); return 0
     if len(args) < 2:
         print(__doc__)
         return 1
+    for p in args:
+        if not Path(p).is_file():
+            print(f'文件不存在: {p}', file=sys.stderr); return 2
     data = json.loads(Path(args[0]).read_text(encoding="utf-8"))
     report = "\n".join(
         Path(p).read_text(encoding="utf-8", errors="replace")

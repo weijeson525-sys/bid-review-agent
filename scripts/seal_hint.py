@@ -5,6 +5,7 @@ black seals and scanned copies will false-flag; human confirms each page.
 Usage: seal_hint.py BID.pdf EXTRACTED.txt [--red-min 200]  Exit 2 on flagged pages."""
 import argparse, re, subprocess, sys, tempfile
 from pathlib import Path
+from _guard import read_input
 def red_pixels(ppm: Path) -> int:
     data=ppm.read_bytes(); parts=data.split(None,4)
     # P6 header: magic width height maxval, single whitespace before raster
@@ -25,14 +26,16 @@ def red_pixels(ppm: Path) -> int:
 def main():
     ap=argparse.ArgumentParser(); ap.add_argument("pdf"); ap.add_argument("txt")
     ap.add_argument("--red-min",type=int,default=200); a=ap.parse_args()
-    text=Path(a.txt).read_text(encoding='utf-8',errors='replace')
+    text=read_input(a.txt)
     demand={}
     for m in re.finditer(r"\[\[p\.(\d+)\]\](.*?)(?=\[\[p\.\d+\]\]|\Z)",text,re.S):
         if any(k in m.group(2) for k in ("盖章","签字","签章","公章")):
             demand[int(m.group(1))]=True
     flagged=0
     with tempfile.TemporaryDirectory() as td:
-        subprocess.run(["pdftoppm","-r","60",a.pdf,f"{td}/pg"],check=True,capture_output=True)
+        r=subprocess.run(["pdftoppm","-r","60",a.pdf,f"{td}/pg"],capture_output=True)
+        if r.returncode!=0:
+            print(f"PDF渲染失败（损坏/加密/不存在）: {a.pdf}",file=sys.stderr); return 2
         pages=sorted(Path(td).glob("pg*.ppm"))
         for i,pg in enumerate(pages,1):
             red=red_pixels(pg)

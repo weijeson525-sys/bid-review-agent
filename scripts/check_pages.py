@@ -3,9 +3,10 @@
 Usage: check_pages.py EXTRACTED.txt [--min-chars 20]  Exit 2 on blank pages."""
 import argparse, re, sys
 from pathlib import Path
+from _guard import read_input
 def main():
     ap=argparse.ArgumentParser(); ap.add_argument("file"); ap.add_argument("--min-chars",type=int,default=20)
-    a=ap.parse_args(); text=Path(a.file).read_text(encoding='utf-8',errors='replace')
+    a=ap.parse_args(); text=read_input(a.file)
     parts=re.split(r"\[\[(p\.\d+)\]\]",text); blank=[]
     for i in range(1,len(parts)-1,2):
         body=re.sub(r"\s+","",parts[i+1])

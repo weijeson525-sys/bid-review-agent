@@ -21,6 +21,7 @@ import argparse
 import re
 import sys
 from pathlib import Path
+from _guard import read_input
 
 MARKER = re.compile(r"\[\[p\.(\d+)\]\]")
 CHAPTER = re.compile(r"第([一二三四五六七八九十\d]+)章\s*([^\n。．.]{2,30})")
@@ -59,7 +60,7 @@ def main() -> int:
     ap.add_argument("--report")
     ap.add_argument("-o", "--out")
     args = ap.parse_args()
-    text = Path(args.file).read_text(encoding="utf-8", errors="replace")
+    text = read_input(args.file)
     pages = pages_of(text)
     maxp = max(pages) if pages else 0
     out = [f"# 清点清单 {args.file}（{maxp} 页，{len(text)} 字）", ""]
@@ -82,6 +83,15 @@ def main() -> int:
                 key = f"第{m.group(1)}章 {m.group(2).strip()}"
                 chapters.setdefault(key, p)
     ordered = sorted(chapters.items(), key=lambda kv: kv[1])
+    # v1.7.0: 嵌套/重复章标题(合同内第一章总则等)会造成p.23-p.22零页跨度;
+    # 同页多章只保留首个, 跨度<=0的丢弃并计数
+    seen_pages, deduped, dropped = set(), [], 0
+    for title, start in ordered:
+        if start in seen_pages:
+            dropped += 1; continue
+        seen_pages.add(start); deduped.append((title, start))
+    ordered = deduped
+    if dropped: out.append(f"（同页重复/嵌套章标题已合并 {dropped} 个）")
     out.append("## 章节覆盖")
     report = Path(args.report).read_text(encoding="utf-8",
                                          errors="replace") \

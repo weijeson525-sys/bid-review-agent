@@ -14,6 +14,7 @@ import re
 import sys
 from datetime import date
 from pathlib import Path
+from _guard import read_input
 
 # (?<![\w-]) 排除招标编号里的 2026-6-01 这类编号片段被误读成日期
 DATE_RE = re.compile(
@@ -38,7 +39,7 @@ def main() -> int:
     loc = "?"
     # 标题常与日期分行，表格里甚至在日期下一行（真实招标实测：
     # 澄清截止的「投标人要求澄清」在日期行之后），上下文取前后各数行
-    lines = Path(args.file).read_text(encoding="utf-8", errors="replace").splitlines()
+    lines = read_input(args.file).splitlines()
     for idx, line in enumerate(lines):
         m = MARKER.search(line)
         if m:

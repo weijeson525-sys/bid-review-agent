@@ -11,6 +11,7 @@ Exit 2 on any mismatch.
 import re
 import sys
 from pathlib import Path
+from _guard import read_input
 
 DIGITS = {"零": 0, "壹": 1, "贰": 2, "叁": 3, "肆": 4, "伍": 5,
           "陆": 6, "柒": 7, "捌": 8, "玖": 9}
@@ -50,19 +51,20 @@ def main() -> int:
     if len(sys.argv) != 2 or sys.argv[1] in ("-h", "--help"):
         print(__doc__)
         return 0 if len(sys.argv) == 2 else 1
-    if not Path(sys.argv[1]).is_file():
-        print(f"文件不存在: {sys.argv[1]}", file=sys.stderr)
-        return 1
     risks = 0
     loc = "?"
-    for line in Path(sys.argv[1]).read_text(encoding="utf-8", errors="replace").splitlines():
+    lines = read_input(sys.argv[1]).splitlines()
+    for idx, line in enumerate(lines):
         m = MARKER.search(line)
         if m:
             loc = m.group(1)
         for um in UPPER_RE.finditer(line):
             upper = parse_upper(um.group(0))
+            # v1.7.0: PDF换行会把小写/大写拆到相邻行, 同行比对被击穿
+            # (埋雷实测漏检废标级大小写不一致) -> 前后2行窗口内找小写
+            window = "\n".join(lines[max(0, idx-2):idx+3])
             nums = [(float(n.replace(",", "")) * (10000 if u == "万元" else 1))
-                    for n, u in NUM_RE.findall(line)]
+                    for n, u in NUM_RE.findall(window)]
             status = ""
             if nums and all(abs(n - upper) > 0.01 for n in nums):
                 status = f"  <-- RISK 大小写不一致 小写={nums}"

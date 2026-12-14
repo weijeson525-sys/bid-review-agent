@@ -9,6 +9,7 @@ import difflib
 import re
 import sys
 from pathlib import Path
+from _guard import read_input
 
 MARKER = re.compile(r"\[\[(p\.\d+|¶\d+|L\d+)\]\]")
 
@@ -30,8 +31,8 @@ def main() -> int:
     if len(sys.argv) != 3:
         print(__doc__)
         return 1
-    old = paragraphs(Path(sys.argv[1]).read_text(encoding="utf-8", errors="replace"))
-    new = paragraphs(Path(sys.argv[2]).read_text(encoding="utf-8", errors="replace"))
+    old = paragraphs(read_input(sys.argv[1]))
+    new = paragraphs(read_input(sys.argv[2]))
     old_texts = [t for _, t in old]
     new_texts = [t for _, t in new]
     sm = difflib.SequenceMatcher(a=old_texts, b=new_texts, autojunk=False)

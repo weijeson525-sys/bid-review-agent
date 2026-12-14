@@ -2,7 +2,7 @@
 """标书查重自查: paragraph-level similarity between two extracted texts.
 
 Clean-room implementation of the paid tools' 两两比对查重 feature:
-character 5-gram shingles + Jaccard, reports paragraph pairs above
+character 3-gram shingles + Jaccard/containment (v1.7.0: 5-gram对中文改写全盲, 改写段相似度<10%), reports paragraph pairs above
 threshold with locations. Self-check only; not a plagiarism verdict.
 
 Usage: dedup_check.py A.txt B.txt [--threshold 0.5]
@@ -12,6 +12,7 @@ import argparse
 import re
 import sys
 from pathlib import Path
+from _guard import read_input
 
 MARKER = re.compile(r"\[\[(p\.\d+|¶\d+|L\d+)\]\]")
 
@@ -29,7 +30,7 @@ def paragraphs(text: str) -> list[tuple[str, str]]:
     return out
 
 
-def shingles(s: str, n: int = 5) -> set[str]:
+def shingles(s: str, n: int = 3) -> set[str]:
     return {s[i:i + n] for i in range(len(s) - n + 1)}
 
 
@@ -39,8 +40,8 @@ def main() -> int:
     ap.add_argument("b")
     ap.add_argument("--threshold", type=float, default=0.5)
     args = ap.parse_args()
-    pa = paragraphs(Path(args.a).read_text(encoding="utf-8", errors="replace"))
-    pb = paragraphs(Path(args.b).read_text(encoding="utf-8", errors="replace"))
+    pa = paragraphs(read_input(args.a))
+    pb = paragraphs(read_input(args.b))
     sb = [(loc, s, shingles(s)) for loc, s in pb]
     found = 0
     for loc_a, text_a in pa:
@@ -49,7 +50,9 @@ def main() -> int:
             union = sh_a | sh_b
             if not union:
                 continue
-            sim = len(sh_a & sh_b) / len(union)
+            jac = len(sh_a & sh_b) / len(union)
+            cont = len(sh_a & sh_b) / max(min(len(sh_a), len(sh_b)), 1)
+            sim = max(jac, cont * 0.8)
             if sim >= args.threshold:
                 found += 1
                 print(f"{sim:.0%}  A@{loc_a} ~ B@{loc_b}  {text_a[:60]}...")

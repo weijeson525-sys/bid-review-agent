@@ -117,6 +117,11 @@ def main() -> int:
             failed = True
             continue
         body = re.sub(r"\[\[[^\]]+\]\]", "", text).strip()
+        if body and body.count("\ufffd") / len(body) > 0.05:
+            print(f"GARBLED {path}: 乱码率 {body.count(chr(0xfffd))}/{len(body)}"
+                  "（编码错误/损坏），拒绝假装抽取成功", file=sys.stderr)
+            failed = True
+            continue
         if len(body) < 20:
             print(f"EMPTY {path}: no extractable text (scanned? needs OCR)",
                   file=sys.stderr)

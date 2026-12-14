@@ -14,6 +14,7 @@ import json
 import re
 import sys
 from pathlib import Path
+from _guard import read_input
 
 CATEGORIES = {
     "废标判决": ["废标", "无效投标", "无效标", "无效文件", "投标无效",
@@ -73,6 +74,8 @@ def scan(text: str) -> list[dict]:
         if m:
             location = m.group(1)
         own = _norm(line)
+        if len(own) < 4:  # v1.7.0 空行/碎行命中是假阳性大头(抽样22-40%)
+            continue
         joined = own + (_norm(lines[i + 1]) if i + 1 < len(lines) else "")
         for cat, words in CATEGORIES.items():
             matched = [w for w in words
@@ -95,7 +98,7 @@ def main() -> int:
     ap.add_argument("file")
     ap.add_argument("-o", "--out")
     args = ap.parse_args()
-    text = Path(args.file).read_text(encoding="utf-8", errors="replace")
+    text = read_input(args.file)
     hits = scan(text)
     payload = {"source": args.file, "total": len(hits), "hits": hits}
     out = json.dumps(payload, ensure_ascii=False, indent=1)
