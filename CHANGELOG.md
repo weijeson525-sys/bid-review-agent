@@ -18,3 +18,11 @@
 - 新增合规检查清单模板；SKILL 增加 Go/No-Go、三道人工闸口、
   暗标、素材索引、整改闭环。
 - 上游 wenbiao / aitoubiaoling-bid-review / BidMaster-Pro 已 fork 存档。
+
+## 1.2.0 — 2026-12-14
+
+- 付费产品功能对标（WorkBuddy/标捷/链企Buddy/智标领航/云境/标小信/
+  tocheck/Loopio，见 REFERENCES.md）：clean-room 复刻，不翻付费代码。
+- 新增 dedup_check.py 段落查重（5-gram Jaccard，合成文本测出 100% 雷同段）
+  与 diff_versions.py 多版本比对留痕。
+- SKILL 增加红黄绿分级、四角色并行审、防重差异化四维。
