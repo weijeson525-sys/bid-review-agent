@@ -14,6 +14,15 @@ v1.8.0 noise governance (round-2 labelled sample: false positives
 words kept), title/form-label/TOC-line drops, weak-word context
 rules, exact-duplicate folding (dup count kept). --raw = pre-1.8.0
 behaviour. New files: spot-check dropped list before trusting.
+Spiral-9 (unreleased): strip [[p.N]]/[[¶N]] markers before matching
+(they broke heading/label rules on DOCX and polluted hit text);
+weak-word context v2 (template first-person declarations, marker
+definitions, checkbox core-product, weight-without-number, score
+fragments, 份数/签字 misclassification, glued trailing headings,
+continuation fragments); same-line multi-category hits are clustered
+into ONE hit (category=highest priority, categories/keywords_all keep
+every category/keyword) so one disposition clears the line once --
+line-level recall unchanged, category detail preserved.
 """
 import argparse
 import json
@@ -71,13 +80,6 @@ def _norm(s: str) -> str:
     return WS.sub("", s)
 
 
-WS = re.compile(r"\s+")
-
-
-def _norm(s: str) -> str:
-    return WS.sub("", s)
-
-
 CONSEQ = ["无效","不得","必须","不允许","拒绝","否决","满分","不得分",
           "不予","禁止","严禁","否则","不组织","不召开","自行踏勘","无需"]
 HEADING = re.compile(r"^(第[一二三四五六七八九十\d]+[章节条部分篇]|"
@@ -120,7 +122,7 @@ def drop_reason(cat, kw, line, nxt_line):
             r"系统|平台|手册|扫码|登录", own):
         return "电子营业执照系统名"
     if cat == "证明材料" and kw == "中标通知书" and not re.search(
-            r"附|提供|复印件|扫描件", own):
+            r"附上|附件|附后|须附|应附|随附|提供|复印件|扫描件", own):
         return "中标通知书误分类"
     if kw == "分包" and not re.search(r"(?<!划)分包(?!件)", own):
         return "分包跨词"
@@ -129,6 +131,44 @@ def drop_reason(cat, kw, line, nxt_line):
     if cat == "证明材料" and kw == "职称" and not re.search(
             r"具有|须|高级|中级|工程师|要求", own):
         return "职称表头"
+    # --- spiral-9 weak-word context v2 (round2 out-of-sample sample) ---
+    conseq = any(c in own for c in CONSEQ) or "无效" in own or "否则" in own
+    if cat == "实质性标记" and re.search(r"[★▲][”\"']{0,3}(系指|是指)", own):
+        return "标记定义句"
+    if cat in ("判决动词", "承诺声明", "时间节点", "合同商务",
+               "实质性标记") and not conseq and re.search(
+            r"^(我方|我公司|本公司|我单位)(承诺|声明)|我方承诺除", own):
+        return "模板承诺正文"
+    if kw == "虚假" and re.search(r"虚假(陈述|宣传)", own):
+        return "虚假陈述套话"
+    if kw == "承诺" and re.search(r"履职尽责承诺|承诺的(质量|工期|服务)", own) \
+            and not re.search(r"承诺函|承诺书", own):
+        return "承诺评分项名"
+    if kw == "核心产品" and not re.search(r"品牌|评审|得分|价格", own):
+        return "核心产品勾选/背景"
+    if kw == "权重" and not re.search(r"%|分|占", own + nxt):
+        return "权重无数值"
+    if cat == "评分" and kw == "得分" and len(own) <= 18 \
+            and not re.search(r"\d|不得分|满分", own):
+        return "得分碎行"
+    if kw == "份数" and not re.search(r"投标文件|响应文件|正本|副本", own):
+        return "份数非标书"
+    if kw in ("签字", "签章") and re.search(r"会议纪要|会议记录", own):
+        return "签字会议语境"
+    if kw == "签订合同" and re.search(r"与你方|以我方名义", own):
+        return "模板签订合同"
+    if kw == "保证金" and "保证金额人民币（大写）" in own:
+        return "保证金表单填空"
+    if cat in ("合同商务", "判决动词") and len(own) <= 14 \
+            and own[:1] in "及和或的" and not conseq \
+            and not re.search(r"\d", own):
+        return "碎行续行"
+    # heading glued to end of previous paragraph (DOCX): 。4.询问、质疑、投诉、补偿救济
+    tail = re.search(r"。\d+(?:\.\d+)*[.、]?([^。；]{2,20})$", own)
+    if tail and kw in tail.group(1) and not conseq and len(own) > 30:
+        return "段末粘连标题"
+    if re.search(r"（正本或副本）$", own) and len(own) <= 20:
+        return "标题/表单标签"
     if not (cat == "实质性标记" and ("★" in own or "▲" in own)):
         if len(own) <= 24 and not any(c in own for c in CONSEQ) \
                 and not re.search(r"得\d+(\.\d+)?分|满分", own):
@@ -138,19 +178,26 @@ def drop_reason(cat, kw, line, nxt_line):
     return None
 
 
+PRIORITY = ["废标判决", "资格门槛", "实质性标记", "承诺声明", "电子投标",
+            "证明材料", "时间节点", "评分", "程序救济", "合同商务",
+            "判决动词"]
+
+
 def scan(text: str, raw_mode: bool = False) -> list[dict]:
     hits = []
     dropped = {}
     location = "?"
     lines = text.splitlines()
-    for i, line in enumerate(lines):
-        m = MARKER.search(line)
+    for i, raw_line in enumerate(lines):
+        m = MARKER.search(raw_line)
         if m:
             location = m.group(1)
+        line = raw_line if raw_mode else MARKER.sub("", raw_line)
         own = _norm(line)
         if len(own) < 4:
             continue
-        nxt = lines[i + 1] if i + 1 < len(lines) else ""
+        nxt_raw = lines[i + 1] if i + 1 < len(lines) else ""
+        nxt = nxt_raw if raw_mode else MARKER.sub("", nxt_raw)
         joined = own + _norm(nxt)
         for cat, words in CATEGORIES.items():
             matched = [w for w in words
@@ -177,9 +224,27 @@ def scan(text: str, raw_mode: bool = False) -> list[dict]:
     scan.dropped = dropped
     if raw_mode:
         return hits
-    seen, folded = {}, []
+    # cluster same-line multi-category hits into one disposition unit;
+    # every category/keyword is preserved on the clustered hit.
+    by_line, order = {}, []
     for h in hits:
-        k = (h["category"], _norm(h["text"]))
+        if h["line"] not in by_line:
+            by_line[h["line"]] = []
+            order.append(h["line"])
+        by_line[h["line"]].append(h)
+    clustered = []
+    for ln in order:
+        grp = sorted(by_line[ln],
+                     key=lambda h: PRIORITY.index(h["category"]))
+        head = dict(grp[0])
+        head["categories"] = [h["category"] for h in grp]
+        head["keywords_all"] = [w for h in grp for w in h["keywords"]]
+        head["keywords_by_cat"] = {h["category"]: h["keywords"]
+                                   for h in grp}
+        clustered.append(head)
+    seen, folded = {}, []
+    for h in clustered:
+        k = (tuple(sorted(h["categories"])), _norm(h["text"]))
         if k in seen:
             seen[k]["dup"] = seen[k].get("dup", 1) + 1
         else:

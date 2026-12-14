@@ -1,22 +1,35 @@
 #!/usr/bin/env python3
-"""评分矩阵抽取 + 定稿门 (v1.10.0).
+"""评分矩阵抽取 + 定稿门 (v1.10.0, spiral-9 extraction rework).
 
-v1.8.0 measured scoring extraction recall ~63% and forbade auto-final
-matrices. This script narrows the gap with structure instead of more
-regex luck:
-  - anchors first: 总分/满分/分值组成/权重 lines pin the total;
-  - category rows （综合部分（20分）) and item rows （项目业绩 3分） are
-    extracted separately; sub-criteria （得2分/最多得4分/扣2分/4-5分
-    ranges) are excluded, they are not matrix rows;
-  - split scores across lines (12 / 分） and inline lists
-    （评分：技术40分、商务30分） are handled;
-  - FINALIZATION GATE: the matrix may be called 定稿候选 only when
-    category scores sum to the total AND item scores sum to their
-    category (or, with no categories, items sum to the total).
-    Otherwise output is 候选清单 with the exact gap -- never a silent
-    subset-sum story. Even 定稿候选 needs human spot-check of row
-    names against the original table (layout extraction can garble
-    names while scores still add up).
+Measured on real tenders, the old extractor produced category
+explosions （一档（3分） tier rows counted as categories) and near-zero
+items on DOCX cell-sequence tables. Spiral-9 structure rules:
+  - strip [[p.N]]/[[¶N]] markers (they broke name matching);
+  - DOCX table mode: 序号/评分项/标准/分值 header, then rows of
+    seq / name / standard... / bare score;
+  - parenthesized rows 名称（X分） incl. name split over the previous
+    line, score split （X / 分）, and name-only-previous-line rows;
+    tier rows （一档/二档/优秀/良好...) are sub-criteria, excluded;
+  - category rows only from anchor blocks （分值构成/组成/共X分其中）
+    or category-shaped names （技术分/综合部分/商务技术分...);
+    everything else is a leaf item, so parent+child double counting
+    shows up as item_sum > total instead of a fake subset-sum pass;
+  - weight rows （权重占30%) become categories when total is 100.
+
+FINALIZATION GATE (quantified, all must hold for 定稿候选）:
+  1. explicit total anchor, or category/item double-sum
+     self-anchor (no assumed 100);
+  2. category scores sum to total (or no categories extracted);
+  3. leaf item scores sum to total, with >=3 items;
+  4. no unnamed/garbled rows （名待核， or names containing 。；/digits
+     or ending 等） -- a sum that adds up with garbled names is not
+     finalizable;
+  5. no duplicate item name carrying two different scores.
+Otherwise output is 候选清单 with the exact gap and gate failures.
+Even 定稿候选 needs human spot-check of row names against the
+original table (layout extraction can garble names while scores
+still add up). Subset-sum reconciliation is banned: it passed on
+parent+child double counts in round-2 testing.
 
 Usage: score_matrix.py TENDER.txt [-o matrix.csv]
 Exit 0: 定稿候选. Exit 2: only candidates / gap remains.
@@ -28,160 +41,414 @@ import sys
 
 from _guard import read_input
 
-ANCHOR = re.compile(r"(?:总分|分值组成)[^\d]{0,8}(\d+(?:\.\d+)?)\s*分|满分\s*100\s*分")
-CAT_RE = re.compile(r"^(.{2,12}?)[（(](\d+(?:\.\d+)?)\s*分[）)]\s*$")
-ITEM_RE = re.compile(r"^(.{2,20}?)\s+(\d+(?:\.\d+)?)\s*分\s*$")
-INLINE_RE = re.compile(r"评分[:：](.+)")
-INLINE_ITEM = re.compile(r"([一-鿿]{2,10}?)\s*(\d+(?:\.\d+)?)\s*分")
-SUBCRIT = re.compile(r"得\s*\d|最多|扣\s*\d|满分|基准|权重|每[提供项有]|"
-                     r"\d+\s*[-~至]\s*\d+\s*分|不得分")
-NAME_BAD = re.compile(r"^\d+$|序号|内容|分数|备注|评标|评审因素|得分")
+MARKER = re.compile(r"\[\[(p\.\d+|¶\d+|L\d+)\]\]")
+ANCHOR = re.compile(r"(?:总分|分值组成|分值构成)\s*[^\d]{0,6}"
+                    r"(\d+(?:\.\d+)?)\s*分|共\s*(100)\s*分|"
+                    r"满分\s*100\s*分")
+CAT_NAME = re.compile(
+    r"^(技术|商务|价格|报价|综合|商务技术|技术商务|施工组织设计|"
+    r"资信|信誉|服务)(分|部分|标|评审)?$|"
+    r"^(综合|技术|商务|价格|报价)部分$|部分$|^(商务|技术|综合)标$")
+TIER = re.compile(r"^[一二三四五六七八九十]档|^(优秀|良好|较好|一般|"
+                  r"合格|不合格|满足|基本满足)")
+SUBCRIT = re.compile(r"得\s*\d|最多|最高得|扣\s*\d|基准|每[提供项有]|"
+                     r"\d+\s*[-~至]\s*\d+\s*分|不得分|满分\s*\d")
+NAME_BAD = re.compile(r"^\d+$|序号|内容|分数|备注|评标|评审因素|得分|"
+                      r"分值|标准|评分项")
+GARBLED = re.compile(r"[。；;]|\d|等$|分）|（|）")
 
 
 def clean_name(s):
-    s = re.sub(r"\s+", "", s).strip("、，,；;：:|｜")
-    s = re.sub(r"^\d+[.、]?", "", s)
+    s = MARKER.sub("", s)
+    s = re.sub(r"\s+", "", s).strip("、，,；;：:|｜·-—")
+    s = re.sub(r"^(\d+(\.\d+)*[.、]?|（\d+）|\(\d+\)|[一二三四五六]、)", "", s)
+    s = re.sub(r"^\d+", "", s)
     return s
 
 
+def name_ok(name):
+    return (2 <= len(name) <= 16 and not NAME_BAD.search(name)
+            and not GARBLED.search(name) and not TIER.match(name))
+
+
 def scoring_region(lines):
-    """Loose table patterns only inside the scoring section; elsewhere
-    bare numbers are clause numbers/dates, not scores."""
-    cands = [i for i, ln in enumerate(lines)
-             if re.search(r"详细评审|评分办法|评标办法|评分标准|分值构成", ln)]
+    pat = re.compile(r"详细评审|评分办法|评标办法|评分标准|评分细则|"
+                     r"分值构成|分值组成|评审标准|评分表")
+    cands = [i for i, ln in enumerate(lines) if pat.search(ln)
+             and "...." not in ln and "…" not in ln]
     if not cands:
         return set()
-    # TOC / cross-references also match; the real table is the candidate
-    # with the densest score lines after it
-    start = max(cands, key=lambda i: sum(
-        1 for ln in lines[i:i + 300] if re.search(r"\d+\s*分", ln)))
-    end = min(len(lines), start + 500)
-    for i in range(start + 10, end):
-        if re.search(r"评标程序|评审程序|定标|中标候选人.*确定", lines[i]):
+    def heading_like(i):
+        t = lines[i].strip()
+        return len(re.sub(r"\s+", "", t)) <= 40 or \
+            bool(re.match(r"^(第[一二三四五六]章|\d+(\.\d+)*\s*\S{0,6}"
+                          r"(评分|评标|评审|分值))", t))
+    pool = [i for i in cands if heading_like(i)] or cands
+    start = max(pool, key=lambda i: (sum(
+        1 for ln in lines[i:i + 200] if re.search(r"\d+\s*分", ln)), i))
+    end = min(len(lines), start + 700)
+    for i in range(start + 100, end):
+        t = lines[i].strip()
+        if len(re.sub(r"\s+", "", t)) <= 30 and re.search(
+                r"投标文件格式|响应文件格式|合同条款及格式", t):
             end = i
             break
     return set(range(start, end))
 
 
 def extract(text):
-    lines = text.splitlines()
+    raw_lines = text.splitlines()
+    lines = [MARKER.sub("", ln) for ln in raw_lines]
     region = scoring_region(lines)
-    page = "?"
-    anchors, cats, items = [], [], []
-    seen = set()
-    for i, ln in enumerate(lines):
-        m = re.search(r"\[\[p\.(\d+)\]\]", ln)
+    pages, page = [], "?"
+    for ln in raw_lines:
+        m = MARKER.search(ln)
         if m:
-            page = m.group(1)
+            page = m.group(1).replace("p.", "")
+        pages.append(page)
+    anchors, cats, items = [], [], []
+    seen_cat, seen_item = set(), set()
+
+    def add_cat(name, score, i):
+        name = clean_name(name)
+        if not name_ok(name) or score <= 0 or score > 100:
+            return
+        key = (name, score)
+        if key not in seen_cat:
+            seen_cat.add(key)
+            cats.append({"page": pages[i], "name": name, "score": score,
+                         "kind": "cat", "line": i})
+
+    def add_item(name, score, i):
+        name = clean_name(name)
+        if score <= 0 or score > 100:
+            return
+        if not name_ok(name):
+            name = "条目(名待核)"
+        key = (name, score)
+        if key not in seen_item:
+            seen_item.add(key)
+            items.append({"page": pages[i], "name": name, "score": score,
+                          "kind": "item", "line": i})
+
+    def add_row(name, score, i, force_cat=False):
+        name = clean_name(name)
+        if name in ("投标报价", "价格分", "报价分"):
+            add_cat(name, score, i)
+            add_item(name, score, i)
+        elif force_cat or CAT_NAME.match(name):
+            add_cat(name, score, i)
+            # a category that is also a leaf （投标报价10 under its own
+            # category) still needs its leaf row for the item sum;
+            # handled by caller when the row is a table leaf.
+        else:
+            add_item(name, score, i)
+
+    # --- DOCX cell-sequence table: header then seq/name/std.../score
+    for i in range(len(lines) - 3):
+        window = [clean_name(x) for x in lines[i:i + 6]]
+        if not (any(w in ("评分项", "评审因素", "评分因素", "评审内容")
+                    for w in window)
+                and any(w in ("分值", "分数", "得分") for w in window)):
+            continue
+        j = i + 1
+        while j < len(lines) and lines[j].strip() in (
+                "序号", "评分项", "评审因素", "评分因素", "评审依据及标准",
+                "评审标准", "标准", "分值", "分数", "得分", "备注"):
+            j += 1
+        rows, expect = 0, 1
+        while j < len(lines) - 2 and rows < 60:
+            if lines[j].strip() != str(expect):
+                break
+            name = clean_name(lines[j + 1])
+            k = j + 2
+            score = None
+            while k < min(j + 40, len(lines)):
+                s = lines[k].strip()
+                if re.fullmatch(r"\d+(?:\.\d+)?", s) and \
+                        lines[k + 1].strip() == str(expect + 1) \
+                        if k + 1 < len(lines) else False:
+                    score = float(s)
+                    break
+                if re.fullmatch(r"\d+(?:\.\d+)?", s) and k > j + 2 and \
+                        float(s) <= 60 and rows >= 0 and \
+                        (k + 1 >= len(lines)
+                         or lines[k + 1].strip() in
+                         (str(expect + 1), "备注", "")
+                         or re.match(r"^(备注|\d+(\.\d+)?\s*(价格|商务|技术))",
+                                     lines[k + 1].strip())):
+                    score = float(s)
+                    break
+                k += 1
+            if score is None or not name_ok(name):
+                break
+            add_item(name, score, j)
+            rows += 1
+            expect += 1
+            j = k + 1
+        if rows >= 3:
+            break
+
+    anchor_block_until = -1
+    for i, ln in enumerate(lines):
         s = ln.strip()
         if not s:
             continue
         for am in ANCHOR.finditer(s):
-            anchors.append((page, s[:60],
-                            float(am.group(1)) if am.group(1) else 100.0))
-        im = INLINE_RE.search(s)
-        if im and ("、" in im.group(1) or "，" in im.group(1)):
-            for name, score in INLINE_ITEM.findall(im.group(1)):
-                key = (clean_name(name), float(score))
-                if key not in seen and not NAME_BAD.search(key[0]):
-                    seen.add(key)
-                    items.append({"page": page, "name": key[0],
-                                  "score": key[1], "kind": "item"})
+            val = float(am.group(1)) if am.group(1) else 100.0
+            if 10 <= val <= 1000:
+                anchors.append((pages[i], s[:60], val))
+        if re.search(r"分值构成|分值组成|共\s*\d+\s*分[，,].{0,4}其中|"
+                     r"评分标准[:：]共", s):
+            anchor_block_until = i + 6
+        # inline composition: 其中商务技术分 90 分，价格分 10 分
+        if "其中" in s and s.count("分") >= 2:
+            for name, score in re.findall(
+                    r"([一-鿿]{2,10}?)\s*(\d+(?:\.\d+)?)\s*分", s):
+                name = re.sub(r"^其中", "", name)
+                if not re.search(r"共|总|满", name):
+                    add_cat(name, float(score), i)
             continue
-        # split score: bare number line, next line starts with 分
-        if re.fullmatch(r"\d+(?:\.\d+)?", s) and i + 1 < len(lines) \
-                and lines[i + 1].strip().startswith("分"):
-            # name = nearest preceding short line
+        # weight category: 技术部分的权重占 50%
+        wm = re.search(r"([一-鿿]{2,10}?)(?:的)?权重占\s*(\d+(?:\.\d+)?)\s*%",
+                       s)
+        if wm:
+            add_cat(wm.group(1), float(wm.group(2)), i)
+            continue
+        # colon row: 施工组织设计：35分 / （1）投标报价：10分
+        if i <= anchor_block_until:
+            for name, score in re.findall(
+                    r"(?:（\d+）|\(\d+\))\s*([一-鿿]{2,10})[:：]"
+                    r"\s*(\d+(?:\.\d+)?)\s*分", s):
+                add_cat(name, float(score), i)
+        cm = re.match(r"^\s*(?:（\d+）|\(\d+\)|\d+[.、])?\s*"
+                      r"([一-鿿]{2,14})[:：]\s*(\d+(?:\.\d+)?)\s*分\s*$", s)
+        if cm and not SUBCRIT.search(s) and \
+                (i in region or i <= anchor_block_until):
+            if cm.group(1) in ("投标报价", "价格分", "报价分"):
+                add_cat(cm.group(1), float(cm.group(2)), i)
+                add_item(cm.group(1), float(cm.group(2)), i)
+            else:
+                add_row(cm.group(1), float(cm.group(2)), i,
+                        force_cat=i <= anchor_block_until)
+            continue
+        # parenthesized rows: a line may carry category+item or
+        # item+tier parens together; handle each, skip tiers.
+        if i in region:
+            parens = list(re.finditer(
+                r"[（(]\s*(?:满分\s*)?(?:\d+(?:\.\d+)?\s*[-~]\s*)?"
+                r"(\d+(?:\.\d+)?)\s*分\s*[）)]", s))
+            split_m = re.search(
+                r"[（(]\s*(?:满分\s*)?(\d+(?:\.\d+)?)\s*[；;]?\s*$", s)
+            if split_m and any(re.match(r"^\s*分\s*[）)]", lines[j])
+                               for j in range(i + 1,
+                                              min(i + 4, len(lines)))):
+                parens.append(split_m)
+            for pm in parens:
+                score = float(pm.group(1))
+                before = clean_name(s[:pm.start()])
+                seg = re.split(r"[。；;：:]", before)[-1]
+                seg = re.sub(r"^.*[）)]", "", seg)
+                # trailing name after standard-text column: last token
+                tokens = [t for t in re.split(r"\s+", s[:pm.start()].strip())
+                          if t]
+                if tokens:
+                    last = clean_name(re.sub(r"[（(]\d.*$", "",
+                                             tokens[-1]))
+                    if name_ok(last) and len(last) <= 14:
+                        seg = last
+                if TIER.match(seg) or seg.endswith(("证", "证书")) \
+                        or "颁发" in seg:
+                    continue
+                name = seg
+                if name_ok(name) and len(name) <= 4:
+                    for j in range(i - 1, max(i - 3, -1), -1):
+                        prev = clean_name(lines[j])
+                        if name_ok(prev) and len(prev) + len(name) <= 16:
+                            name = prev + name
+                            break
+                if not name_ok(name) and (len(seg) > 14 or
+                        re.search(r"颁发|持有|得\s*\d", s[:pm.start()])):
+                    continue
+                if not name_ok(name):
+                    name = ""
+                    for j in range(i - 1, max(i - 4, -1), -1):
+                        prev = clean_name(lines[j])
+                        if name_ok(prev):
+                            name = prev
+                            if j - 1 >= 0:
+                                prev2 = clean_name(lines[j - 1])
+                                if name_ok(prev2) and len(prev2) <= 8 \
+                                        and not re.search(
+                                            r"\d|。", lines[j - 1]):
+                                    cand = prev2 + prev
+                                    if len(cand) <= 16:
+                                        name = cand
+                            break
+                        # name token embedded in a standard-text line
+                        toks = [clean_name(t) for t in
+                                re.split(r"\s{2,}", lines[j].strip())]
+                        toks = [t for t in toks if name_ok(t)
+                                and len(t) <= 10]
+                        if toks:
+                            name = toks[0]
+                            break
+                if name and not TIER.match(name) and score <= 100 and \
+                        (score <= 60 or CAT_NAME.match(name)):
+                    if "满分" in s[max(0, pm.start() - 2):pm.end()] \
+                            and CAT_NAME.match(name) and name not in (
+                                "投标报价", "价格分", "报价分"):
+                        add_cat(name, score, i)
+                    else:
+                        add_row(name, score, i)
+            sm2 = re.search(r"([一-鿿]{2,14})[（(](\d+(?:\.\d+)?)\s", s)
+            if sm2 and i + 1 < len(lines) and re.match(
+                    r"^\s*分\s*[）)]", lines[i + 1]) and \
+                    not TIER.match(sm2.group(1)):
+                add_row(sm2.group(1), float(sm2.group(2)), i)
+            if parens:
+                continue
+        if i in region:
+            bn = re.match(r"^(\d+(?:\.\d+)?)\s{2,}\S", s)
+            if bn and float(bn.group(1)) <= 60 and any(
+                    lines[j].strip().startswith("分")
+                    for j in range(i + 1, min(i + 4, len(lines)))):
+                for j in range(i + 1, min(i + 4, len(lines))):
+                    cand = clean_name(lines[j])
+                    if name_ok(cand) and not lines[j].strip().startswith("分"):
+                        add_row(cand, float(bn.group(1)), i)
+                        break
+                continue
+        # bare-number / next-line-分 split score with name lookback
+        if i in region and re.fullmatch(r"\d+(?:\.\d+)?", s) and \
+                any(lines[j].strip().startswith("分")
+                    for j in range(i + 1, min(i + 4, len(lines)))):
             for j in list(range(i - 1, max(i - 4, -1), -1)) + \
-                    list(range(i + 2, min(i + 5, len(lines)))):
+                    list(range(i + 1, min(i + 4, len(lines)))):
                 cand = clean_name(lines[j])
-                if 2 <= len(cand) <= 14 and not SUBCRIT.search(lines[j]):
-                    key = (cand, float(s))
-                    if key not in seen:
-                        seen.add(key)
-                        items.append({"page": page, "name": cand,
-                                      "score": float(s), "kind": "item"})
+                if name_ok(cand) and not re.match(r"^分", lines[j].strip()):
+                    add_row(cand, float(s), i)
                     break
             continue
         if i in region:
-            loose = None
-            m1 = re.match(r"^\s*(?:\d+\s+)?(\d+(?:\.\d+)?)\s*分\s*$", s)
-            m2 = re.match(r"^\s*([一-鿿]{2,12})\s{2,}(\d+(?:\.\d+)?)\s{2,}", ln)
-            m3 = re.match(r"^\s*(\d+(?:\.\d+)?)\s{2,}", ln)
-            if m1 and float(m1.group(1)) <= 60:
-                loose = (None, float(m1.group(1)))
-            elif m2 and float(m2.group(2)) <= 60 \
-                    and not SUBCRIT.search(m2.group(1)):
-                loose = (clean_name(m2.group(1)), float(m2.group(2)))
-            elif m3 and float(m3.group(1)) <= 60 and any(
-                    lines[j].strip().startswith("分")
-                    for j in range(i + 1, min(i + 5, len(lines)))):
-                loose = (None, float(m3.group(1)))
-            if loose:
-                name, score = loose
-                if not name:
-                    for j in list(range(i - 1, max(i - 4, -1), -1)) + \
-                            list(range(i + 1, min(i + 5, len(lines)))):
-                        cand = clean_name(lines[j])
-                        if 2 <= len(cand) <= 12 and not SUBCRIT.search(lines[j]) \
-                                and not re.search(r"\d", cand):
-                            name = cand
-                            break
-                name = name or "条目(名待核)"
-                key = (name, score)
-                if key not in seen and not NAME_BAD.search(name):
-                    seen.add(key)
-                    items.append({"page": page, "name": name,
-                                  "score": score, "kind": "item",
-                                  "line": i})
+            sq = re.match(r"^\d+\s+(\d+(?:\.\d+)?)\s*分\s*$", s)
+            if sq:
+                parts = []
+                for j in range(i - 1, max(i - 4, -1), -1):
+                    prev = clean_name(lines[j])
+                    if name_ok(prev) and len(prev) <= 8:
+                        parts.append(prev)
+                    elif prev:
+                        toks = [clean_name(t) for t in
+                                re.split(r"\s{2,}", lines[j].strip())]
+                        toks = [t for t in toks if name_ok(t)
+                                and len(t) <= 8]
+                        if toks:
+                            parts.append(toks[-1])
+                        break
+                if parts:
+                    add_row("".join(reversed(parts)),
+                            float(sq.group(1)), i)
+                    continue
+        # end-of-line item: 项目业绩 3分 (region only, short name)
+        if i in region:
+            mm = re.match(r"^([一-鿿]{2,14})\s+(\d+(?:\.\d+)?)\s*分\s*$", s)
+            if mm:
+                add_row(mm.group(1), float(mm.group(2)), i)
                 continue
-        # parenthesized category score anywhere in line: （20 分）
-        pm = re.search(r"[（(](\d+(?:\.\d+)?)\s*分[）)]", s)
-        if pm and "满分" not in s and "得" not in s[:pm.start()]:
-            before = clean_name(re.sub(r"^\d+", "", s[:pm.start()]))
-            name = before if 2 <= len(before) <= 10 else "类别(名待核)"
-            key = ("CAT:" + name, float(pm.group(1)))
-            if key not in seen:
-                seen.add(key)
-                cats.append({"page": page, "name": name,
-                             "score": float(pm.group(1)), "kind": "cat",
-                             "line": i})
+            mid = re.match(r"^\s*([一-鿿]{2,12})\s{2,}(\d+(?:\.\d+)?)"
+                           r"\s*分(?:\s|$)", ln)
+            if not mid:
+                mn2 = re.match(r"^\s*([一-鿿]{2,12})\s{2,}"
+                               r"(\d+(?:\.\d+)?)\s{2,}\S", ln)
+                if mn2 and float(mn2.group(2)) <= 60 and any(
+                        re.search(r"(^|\s)分(\s|$)", lines[j])
+                        for j in range(i + 1, min(i + 4, len(lines)))):
+                    name = mn2.group(1)
+                    for j in range(i - 1, max(i - 3, -1), -1):
+                        prev = clean_name(lines[j])
+                        if name_ok(prev) and len(prev) <= 6:
+                            name = prev + name
+                            break
+                    add_row(name, float(mn2.group(2)), i)
+                    continue
+                # 名称  29  (分 on a following line: split score column)
+                mn = re.match(r"^\s*([一-鿿]{2,12})\s{2,}"
+                              r"(\d+(?:\.\d+)?)\s*$", ln)
+                if mn and any("分" in lines[j]
+                              for j in range(i + 1, min(i + 4, len(lines)))):
+                    name = mn.group(1)
+                    for j in range(i - 1, max(i - 3, -1), -1):
+                        prev = clean_name(lines[j])
+                        if name_ok(prev) and len(prev) <= 6:
+                            name = prev + name
+                            break
+                    add_row(name, float(mn.group(2)), i)
+                    continue
+            if mid:
+                add_row(mid.group(1), float(mid.group(2)), i)
+    # dedup categories: 报价30 vs 投标报价30 (containment, same score)
+    dedup_cats = []
+    for c in sorted(cats, key=lambda c: -len(c["name"])):
+        if any(c["score"] == d["score"] and
+               (c["name"] in d["name"] or d["name"] in c["name"]
+                or c["name"][:2] == d["name"][:2])
+               for d in dedup_cats):
             continue
-        # mid-line item: 名称<多空格>4分<标准文本>
-        mid = re.match(r"^\s*([一-鿿]{2,12})\s{2,}(\d+(?:\.\d+)?)\s*分(?:\s|$)", ln)
-        if mid and not SUBCRIT.search(s[:mid.end()]):
-            name = clean_name(mid.group(1))
-            key = (name, float(mid.group(2)))
-            if key not in seen and not NAME_BAD.search(name):
-                seen.add(key)
-                items.append({"page": page, "name": name,
-                              "score": float(mid.group(2)),
-                              "kind": "item", "line": i})
-            continue
-        if SUBCRIT.search(s):
-            continue
-        cm = CAT_RE.match(re.sub(r"\s+", "", s)) or CAT_RE.match(s)
-        if cm and not NAME_BAD.search(clean_name(cm.group(1))):
-            key = ("CAT:" + clean_name(cm.group(1)), float(cm.group(2)))
-            if key not in seen:
-                seen.add(key)
-                cats.append({"page": page, "name": clean_name(cm.group(1)),
-                             "score": float(cm.group(2)), "kind": "cat",
-                             "line": i})
-            continue
-        mm = ITEM_RE.match(s)
-        if mm:
-            name = clean_name(mm.group(1))
-            # table rows often carry the standard text after the name;
-            # keep only rows whose name part is short and score-like
-            if 2 <= len(name) <= 14 and not NAME_BAD.search(name):
-                key = (name, float(mm.group(2)))
-                if key not in seen:
-                    seen.add(key)
-                    items.append({"page": page, "name": name,
-                                  "score": float(mm.group(2)),
-                                  "kind": "item", "line": i})
-    return anchors, cats, items
+        dedup_cats.append(c)
+    cats[:] = dedup_cats
+    seen_cat.clear()
+    seen_cat.update((c["name"], c["score"]) for c in cats)
+    # category-shaped items are parents, not leaves: move to cats
+    items = [it for it in items if not any(
+        it["score"] == c["score"] and it["score"] >= 20
+        and it["name"] != c["name"]
+        and any(core in it["name"] for core in
+                ("技术标", "商务标", "技术部分", "商务部分"))
+        for c in cats)]
+    leaves = []
+    for it in items:
+        if CAT_NAME.match(it["name"]) and \
+                (it["name"], it["score"]) not in seen_cat:
+            # keep as leaf too if no other leaf shares its score block;
+            # simplest safe rule: parent rows duplicate category sum,
+            # so move them out of leaves.
+            add_cat(it["name"], it["score"], it["line"])
+        else:
+            leaves.append(it)
+    return anchors, cats, leaves
+
+
+def gate(anchors, cats, items):
+    """Quantified finalization gate. Returns (final, reason)."""
+    fails = []
+    cat_sum = sum(c["score"] for c in cats)
+    item_sum = sum(i["score"] for i in items)
+    if anchors:
+        total = min((a[2] for a in anchors), key=lambda v: abs(v - 100))
+    elif cats and abs(cat_sum - item_sum) < 0.01 and cat_sum >= 50:
+        total = cat_sum  # double-sum self-anchor, not an assumed 100
+    else:
+        fails.append("无总分锚点且双合计不能自锚（总分靠假设）")
+        total = 100.0
+    if cats and abs(cat_sum - total) >= 0.01:
+        fails.append(f"类别合计{cat_sum:g}≠总分{total:g}")
+    if len(items) < 3:
+        fails.append(f"条目仅{len(items)}条（<3）")
+    if abs(item_sum - total) >= 0.01:
+        fails.append(f"条目合计{item_sum:g}≠总分{total:g}"
+                     f"（差{total - item_sum:g}）")
+    garbled = [i["name"] for i in cats + items
+               if "名待核" in i["name"] or GARBLED.search(i["name"])]
+    if garbled:
+        fails.append(f"行名待核/乱码{len(garbled)}条：{garbled[:4]}")
+    by_name = {}
+    for i in items:
+        by_name.setdefault(i["name"], set()).add(i["score"])
+    dup = [n for n, v in by_name.items() if len(v) > 1]
+    if dup:
+        fails.append(f"同名异分{dup[:4]}")
+    return (not fails), "；".join(fails)
 
 
 def main():
@@ -191,10 +458,8 @@ def main():
     a = ap.parse_args()
     text = read_input(a.tender, min_chars=20)
     anchors, cats, items = extract(text)
-    total = anchors[0][2] if anchors else 100.0
-    # category rows that duplicate an item name+score are the same row
-    item_keys = {(i["name"], i["score"]) for i in items}
-    cats = [c for c in cats if (c["name"], c["score"]) not in item_keys]
+    total = min((a[2] for a in anchors),
+                key=lambda v: abs(v - 100)) if anchors else 100.0
     cat_sum = sum(c["score"] for c in cats)
     item_sum = sum(i["score"] for i in items)
     print("锚点: %s" % (anchors or "无（默认总分100）"))
@@ -203,16 +468,11 @@ def main():
     for i in items:
         print("条目 p.%s %s %g分" % (i["page"], i["name"], i["score"]))
     print("类别合计 %g / 条目合计 %g / 总分 %g" % (cat_sum, item_sum, total))
-    final = False
-    if cats and abs(cat_sum - total) < 0.01 and abs(item_sum - total) < 0.01:
-        final = True
-        print("定稿门: 类别与条目双合计=总分 -> 定稿候选（行名仍须人工抽查）")
-    elif not cats and items and abs(item_sum - total) < 0.01:
-        final = True
-        print("定稿门: 条目合计=总分 -> 定稿候选（行名仍须人工抽查）")
+    final, reason = gate(anchors, cats, items)
+    if final:
+        print("定稿门: 锚点+双合计+行名全过 -> 定稿候选（行名仍须人工抽查）")
     else:
-        gap = total - (item_sum if not cats else cat_sum)
-        print("定稿门未过: 差额 %g 分，只能作候选清单，禁止自动定稿" % gap)
+        print("定稿门未过: %s，只能作候选清单，禁止自动定稿" % reason)
     if a.out:
         with open(a.out, "w", newline="", encoding="utf-8") as fh:
             w = csv.writer(fh)

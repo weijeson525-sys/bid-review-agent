@@ -102,6 +102,69 @@ SYSTEM = """你是审标语义判定员。逐条判定投标文件对招标条�
 - 只输出 JSON 数组，不要其他文字。每条格式：{"id": "条款id", "verdict": "响应", "evidence": "原文摘录", "reason": "一两句理由，含关键数字"}，verdict 只能取 响应/部分响应/未响应/矛盾/未找到证据 之一。"""
 
 
+def split_chunks(text, size=3000, overlap=300):
+    """Long-bid chunking: fixed windows with overlap, ids C001..."""
+    chunks, i = [], 0
+    while i < len(text):
+        chunks.append({"id": "C%03d" % (len(chunks) + 1),
+                       "start": i, "text": text[i:i + size]})
+        if i + size >= len(text):
+            break
+        i += size - overlap
+    return chunks
+
+
+def _bigrams(s):
+    s = norm(s)
+    return {s[i:i + 2] for i in range(len(s) - 1)}
+
+
+def retrieve(clause_text, chunks, topk=3):
+    """Rank chunks by char-bigram overlap with the clause (+ number hits).
+    Deterministic, no embedding service needed."""
+    q = _bigrams(clause_text)
+    nums = set(re.findall(r"\d+(?:\.\d+)?%?", clause_text))
+    scored = []
+    for c in chunks:
+        score = len(q & _bigrams(c["text"]))
+        score += 5 * sum(1 for n in nums if n in c["text"])
+        scored.append((score, c))
+    scored.sort(key=lambda x: -x[0])
+    return [c for s, c in scored[:topk] if s > 0] or [scored[0][1]]
+
+
+def judge_batch_chunked(tender, bid, clauses, chunk_chars=3000, topk=3):
+    """Judge a batch against retrieved bid excerpts only (long bids).
+    Returns (findings, sec, retrieval_map clause_id->[chunk_ids])."""
+    chunks = split_chunks(bid, size=chunk_chars)
+    picked, rmap = {}, {}
+    for c in clauses:
+        hits = retrieve(c["text"], chunks, topk=topk)
+        rmap[c["id"]] = [h["id"] for h in hits]
+        for h in hits:
+            picked[h["id"]] = h
+    excerpt = "\n\n".join("【标书片段 %s】\n%s" % (h["id"], h["text"])
+                           for h in sorted(picked.values(),
+                                           key=lambda x: x["start"]))
+    clause_txt = "\n".join("%s: %s（相关片段 %s）"
+                            % (c["id"], c["text"], ",".join(rmap[c["id"]]))
+                            for c in clauses)
+    prompt = ("【招标文件】\n" + tender +
+              "\n\n【投标文件相关片段（长标书切分检索所得，非全文；"
+              "片段外内容视为未提供，证据只能摘自片段）】\n" + excerpt +
+              "\n\n【待判定条款】\n" + clause_txt +
+              "\n\n逐条判定以上 %d 条，输出 JSON 数组。" % len(clauses))
+    res = chat([{"role": "system", "content": SYSTEM},
+                {"role": "user", "content": prompt}],
+               max_tokens=8000, timeout=900)
+    txt = res["content"].strip()
+    txt = re.sub(r"^```(?:json)?|```$", "", txt, flags=re.M).strip()
+    m = re.search(r"\[.*\]", txt, re.S)
+    if not m:
+        raise PoolError("语义判定输出无JSON数组: " + txt[:200])
+    return json.loads(m.group(0)), res.get("sec"), rmap
+
+
 def judge_batch(tender, bid, clauses):
     clause_txt = "\n".join("%s: %s" % (c["id"], c["text"]) for c in clauses)
     prompt = ("【招标文件】\n" + tender + "\n\n【投标文件】\n" + bid +
@@ -126,6 +189,9 @@ def main():
     ap.add_argument("--clauses")
     ap.add_argument("--script-alarms")
     ap.add_argument("--batch", type=int, default=10)
+    ap.add_argument("--chunk-chars", type=int, default=0,
+                    help=">0 强制长标书切分检索判定（每块字数）；"
+                         "0=自动（标书>30000字启用3000字块）")
     ap.add_argument("--no-generic", action="store_true")
     a = ap.parse_args()
 
@@ -147,15 +213,22 @@ def main():
                   open(a.script_alarms, encoding="utf-8", errors="replace")
                   if ln.strip()]
 
-    findings, secs = [], []
+    chunk_chars = a.chunk_chars or (3000 if len(bid) > 30000 else 0)
+    findings, secs, rmap_all = [], [], {}
     try:
         for i in range(0, len(clauses), a.batch):
             batch = clauses[i:i + a.batch]
-            got, sec = judge_batch(tender, bid, batch)
+            if chunk_chars:
+                got, sec, rmap = judge_batch_chunked(
+                    tender, bid, batch, chunk_chars=chunk_chars)
+                rmap_all.update(rmap)
+            else:
+                got, sec = judge_batch(tender, bid, batch)
             secs.append(sec)
             findings.extend(got)
-            print("[semantic] batch %d clauses=%d sec=%s"
-                  % (i // a.batch + 1, len(batch), sec), file=sys.stderr)
+            print("[semantic] batch %d clauses=%d sec=%s chunk=%s"
+                  % (i // a.batch + 1, len(batch), sec, chunk_chars or "-"),
+                  file=sys.stderr)
     except PoolRateLimit as e:
         print("RATE_LIMIT_STOP: %s" % e, file=sys.stderr)
         return 3
@@ -181,7 +254,12 @@ def main():
     bad = 0
     for f in findings:
         ev = f.get("evidence") or ""
-        f["evidence_valid"] = bool(ev) and norm(ev) in bid_norm
+        # Evidence may splice two excerpts with ；— validate per segment,
+        # else legitimate spliced evidence gets downgraded (measured
+        # 2026-12-14: guarded consistency 57-71% vs raw 76-90%).
+        segs = [norm(x) for x in re.split(r"[；;。]", ev) if len(norm(x)) >= 4]
+        f["evidence_valid"] = bool(segs) and all(x in bid_norm for x in segs)
+        f["evidence_segments"] = len(segs)
         if f.get("verdict") not in valid_verdicts:
             f["guard_note"] = "非法verdict: %s" % f.get("verdict")
             f["verdict"] = "未找到证据"
@@ -200,8 +278,10 @@ def main():
                                        if f.get("evidence")
                                        and not f["evidence_valid"]),
                "cross_script": sum(1 for f in findings if f["cross_script"]),
-               "pool_secs": secs}
-    out = {"summary": summary, "clauses": clauses, "findings": findings}
+               "pool_secs": secs, "chunk_chars": chunk_chars,
+               "bid_chars": len(bid)}
+    out = {"summary": summary, "clauses": clauses, "findings": findings,
+           "retrieval": rmap_all}
     if a.out:
         with open(a.out, "w", encoding="utf-8") as fh:
             json.dump(out, fh, ensure_ascii=False, indent=1)
