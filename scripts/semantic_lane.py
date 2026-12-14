@@ -71,15 +71,68 @@ REQ_HINT = re.compile(
     r"付款|质保|违约|知识产权|保密|合同|分包|联合体|工期|保函|保证金")
 
 
+_HEADING = re.compile(r"^\d+(?:\.\d+)*\s*[\u4e00-\u9fffA-Za-z]{2,18}$")
+_PAGE_NOISE = re.compile(r"\[\[p\.\d+\]\]|^.*招标文件\s*$")
+# Conditional/background clauses: judged, but graded P2 so they stop
+# drowning the alarm list (measured 2026-12-14 R10: 联合体/开票/进口
+# 减免 clauses produced most 未响应 noise on a non-consortium bid).
+_P2_HINT = re.compile(r"若为联合体|联合体牵头|开票信息|进口|减免|另行协商|"
+                      r"另行签订|协助.*减免|资金协议")
+_P0_HINT = re.compile(r"★|▲|废标|无效|否决|资格|限价|截止|保证金|签章|"
+                      r"盖章|违约金|保函|质保金|付款|保密|税率|工期|"
+                      r"\d+(?:\.\d+)?\s*[%％]")
+
+
+def _rejoin_wrapped(tender):
+    """PDF extraction wraps sentences across blank lines; rejoin lines
+    whose predecessor does not end a sentence and which do not start a
+    numbered heading / enumerated item. Without this, one clause shatters
+    into 3-4 fragment clauses (R10: 44 clauses, most fragments)."""
+    lines = []
+    for ln in tender.splitlines():
+        s = ln.strip()
+        if not s or _PAGE_NOISE.match(s):
+            continue
+        if lines and not re.search(r"[。；;：:]$", lines[-1]) \
+                and not re.match(r"(\d+(?:\.\d+)+\s|（\d+）|\d+[．.、]\s)", s):
+            lines[-1] += s
+        else:
+            lines.append(s)
+    return "\n".join(lines)
+
+
+def _grade(text):
+    if _P2_HINT.search(text) and not re.search(r"★|▲|废标|无效", text):
+        return "P2"
+    if _P0_HINT.search(text):
+        return "P0"
+    return "P1"
+
+
 def derive_clauses(tender):
-    parts = re.split(r"(?<=[。；;\n])", tender)
-    clauses, seen = [], set()
+    parts = re.split(r"(?<=[。；;])|\n", _rejoin_wrapped(tender))
+    raw, seen = [], set()
     for p in parts:
         s = re.sub(r"\s+", "", p).strip("。；;")
-        if len(s) < 8 or s in seen or not REQ_HINT.search(s):
+        if len(s) < 10 or s in seen or not REQ_HINT.search(s):
+            continue
+        if _HEADING.match(s):  # heading-only line, no requirement
             continue
         seen.add(s)
-        clauses.append({"id": "T%02d" % (len(clauses) + 1), "text": s[:200]})
+        raw.append(s[:240])
+    # Near-duplicate dedup (same obligation restated in two articles):
+    # char-bigram Jaccard > 0.60 keeps the longer statement only.
+    kept = []
+    for s in sorted(raw, key=len, reverse=True):
+        bs = _bigrams(s)
+        if any(len(bs & _bigrams(k)) / max(1, len(bs | _bigrams(k))) > 0.60
+               for k in kept):
+            continue
+        kept.append(s)
+    kept.sort(key=raw.index)
+    clauses = [{"id": "T%02d" % (i + 1), "text": s, "grade": _grade(s)}
+               for i, s in enumerate(kept)]
+    clauses.sort(key=lambda c: (c["grade"], c["id"]))
     return clauses
 
 
@@ -271,7 +324,8 @@ def main():
         f["cross_script"] = bool(nums & alarm_nums) if alarms else False
         if f["verdict"] != "响应":
             bad += 1
-    summary = {"clauses": len(clauses), "findings": len(findings),
+    summary = {"clauses": len(clauses),
+               "grades": dict(Counter(c.get("grade", "-") for c in clauses)), "findings": len(findings),
                "missing_ids": missing, "extra_ids": extra, "dup_ids": dup,
                "verdicts": dict(Counter(f["verdict"] for f in findings)),
                "evidence_invalid": sum(1 for f in findings
