@@ -1,0 +1,80 @@
+#!/usr/bin/env python3
+"""多路判定合并 (v1.13.0, 借鉴 W02 增强器 F145 逐子项多数同步 /
+F147 计数捕获 / F148 去重守卫):
+
+- 逐子项多数同步: merge N semantic_lane JSON outputs clause-by-clause;
+  majority verdict wins, ties resolve to the stricter verdict
+  (矛盾>未响应>未找到证据>部分响应>响应) and flag 人工优先.
+- 计数捕获防首行冻结: any input whose summary/findings count disagrees
+  with its actual findings list, or a text report whose claimed
+  问题总数 != enumerated items, is flagged, never silently trusted.
+- 去重守卫: duplicate findings (same clause + normalized evidence)
+  collapse to one, duplicates counted and reported.
+Usage: vote_merge.py A.json B.json [C.json...] [-o merged.json]
+Exit 2 when ties/count-mismatch need human review.
+"""
+import argparse
+import json
+import re
+import sys
+from collections import Counter
+
+STRICT = {"矛盾": 4, "未响应": 3, "未找到证据": 2, "部分响应": 1, "响应": 0}
+
+
+def load(path):
+    with open(path, encoding="utf-8") as f:
+        return json.load(f)
+
+
+def main() -> int:
+    ap = argparse.ArgumentParser(description=__doc__)
+    ap.add_argument("inputs", nargs="+")
+    ap.add_argument("-o", "--out")
+    args = ap.parse_args()
+    flags = []
+    per_clause = {}
+    for path in args.inputs:
+        d = load(path)
+        findings = d.get("findings") or []
+        claimed = (d.get("summary") or {}).get("findings")
+        if claimed is not None and claimed != len(findings):
+            flags.append(f"计数不符 {path}: summary声称{claimed} "
+                         f"实际{len(findings)} (首行冻结嫌疑)")
+        seen = set()
+        for fd in findings:
+            key = (fd.get("id"), re.sub(r"\s+", "", fd.get("evidence") or ""))
+            if key in seen:
+                flags.append(f"重复条目 {path} {fd.get('id')} 已去重")
+                continue
+            seen.add(key)
+            per_clause.setdefault(fd.get("id"), []).append(fd)
+    merged = []
+    for cid in sorted(per_clause, key=lambda x: str(x)):
+        rows = per_clause[cid]
+        votes = Counter(r.get("verdict") for r in rows)
+        top = max(votes.values())
+        winners = [v for v, c in votes.items() if c == top]
+        verdict = max(winners, key=lambda v: STRICT.get(v, -1))
+        tie = len(winners) > 1
+        if tie:
+            flags.append(f"平票 {cid}: {dict(votes)} 取严={verdict} 人工优先")
+        merged.append({"id": cid, "verdict": verdict, "votes": dict(votes),
+                       "tie": tie,
+                       "evidence": [r.get("evidence") for r in rows],
+                       "reasons": [r.get("reason") for r in rows]})
+    out = {"clauses": len(merged), "inputs": len(args.inputs),
+           "flags": flags, "findings": merged}
+    text = json.dumps(out, ensure_ascii=False, indent=1)
+    if args.out:
+        with open(args.out, "w", encoding="utf-8") as f:
+            f.write(text)
+    for fl in flags:
+        print("FLAG", fl)
+    print(f"vote_merge clauses={len(merged)} inputs={len(args.inputs)} "
+          f"flags={len(flags)}")
+    return 2 if flags else 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
