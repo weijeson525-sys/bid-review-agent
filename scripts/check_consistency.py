@@ -40,6 +40,26 @@ def main():
     part_vals = [float(v.replace(",", "")) for v, _, _ in fees]
     if len(part_vals) >= 2 and vals and abs(sum(part_vals) - min(vals)) > 0.01 and abs(sum(part_vals) - max(vals)) > 0.01:
         flag(f"分项合计 {sum(part_vals):,.2f} != 总价 {sorted(vals)} (分项 {part_vals})")
+    # v1.14.0 round12: 分项表/枚举式万元分项 (旧版只认「X费：N元」,
+    # 表格行 |1|名称|186| 与「名称186万元」枚举全漏, 合计雷脚本盲)
+    def parts_sum_check(label, parts):
+        if len(parts) >= 3 and vals and \
+           all(abs(sum(parts) - v) > 0.01 for v in vals):
+            flag(f"{label}合计 {sum(parts):,.2f} != 总价 {sorted(vals)} (分项 {parts})")
+    tbl, in_tbl = [], False
+    for l in lines:
+        if re.search(r"分项(?:报价|名称|工程)|报价金额", l): in_tbl = True
+        if in_tbl:
+            m = re.match(r"\|\s*\d+\s*\|[^|]+\|\s*([\d,]+(?:\.\d+)?)\s*\|", l)
+            if m: tbl.append(float(m.group(1).replace(",", "")))
+            elif tbl and not l.strip().startswith("|"): in_tbl = False
+    parts_sum_check("分项表", tbl)
+    enum = [float(v.replace(",", "")) for v, _, _ in collect(
+        lines, r"[\u4e00-\u9fff]{2,10}\s*([\d,]+(?:\.\d+)?)\s*万元")]
+    # enumeration only when a 分项报价 lead-in exists (avoid random 万元)
+    if any("分项" in l for l in lines):
+        enum = [v for v in enum if v not in vals]
+        parts_sum_check("分项枚举(万元)", enum)
     durs = collect(lines, r"工期[^\d]{0,10}(\d+)\s*(?:日历天|天)")
     dvals = {int(v) for v, _, _ in durs}
     if len(dvals) > 1: flag(f"工期多处不一致: {sorted(dvals)} 证据 {durs}")
@@ -90,7 +110,8 @@ def main():
         if len(vs) > 1:
             flag(f"{label}多处不一致: {sorted(vs, key=str)} 证据 {hits[:6]}")
         return vs
-    multi("质保期(年)", r"质保(?:期)?[^\d]{0,8}(\d+)\s*年", int)
+    # round12 FP: 质保届满日期为2029年 was grabbed as 质保期2029年
+    multi("质保期(年)", r"质保期(?:为|：|:)?\s*(\d{1,2})\s*年", int)
     multi("故障响应(小时)", r"(?:故障|售后|响应)[^\d]{0,12}(\d+)\s*小时", int)
     multi("团队人数", r"(?:项目团队|团队配置|投入人员|项目组)[^\d]{0,10}(\d+)\s*人", int)
     multi("保证金(元)", r"(?:投标保证金|保证金)[^\d]{0,10}([\d,]+(?:\.\d+)?)\s*元",

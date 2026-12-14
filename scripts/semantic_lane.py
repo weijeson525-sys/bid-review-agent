@@ -31,8 +31,21 @@ list is part of the skill, identical for every sample.
 Usage:
   semantic_lane.py TENDER.txt BID.txt [-o out.json]
                    [--clauses clauses.json] [--script-alarms alarms.txt]
-                   [--batch 10] [--no-generic]
-Exit 2: any 未响应/矛盾/未找到证据/部分响应, invalid evidence, coverage gap.
+                   [--batch 10] [--no-generic | --generic-all]
+Generic clauses are pruned by tender-text signals by default (spiral12):
+a clause whose subject the tender never raises (no itemised price table,
+no discount rate, no track-record requirement, no contract chapter...)
+is skipped or downgraded to P2, and bundled sub-checks the tender does
+not require are narrowed out of the clause text. Every skip / downgrade /
+narrowing is recorded with its reason in summary.generic_pruning -- never
+silent. Bid-side presence of the subject overrides a tender-side absence
+(a bid that volunteers a discount rate still gets it checked), so pruning
+cannot hide an inconsistency the bid itself introduced. --generic-all
+restores the old unconditional 19-clause behaviour; --no-generic drops
+the generic list entirely. P2 findings are judged and reported but do
+not count as alarms for the exit code (P2 = noted, not 刷屏).
+Exit 2: any alarm-grade (P0/P1) 未响应/矛盾/未找到证据/部分响应,
+        invalid evidence, coverage gap.
 Exit 3: pool 429/503 hard stop.
 """
 import argparse
@@ -65,6 +78,184 @@ GENERIC_CLAUSES = [
     ("G19", "合同商务逐项响应：付款节点比例合计、质保金/保函比例与基数、违约金、知识产权与保密期限逐项有明确回应，非仅原则性套话"),
 ]
 
+# --- Generic-clause pruning by tender signal (spiral12 FP governance) ---
+# Measured problem: the 19 generic clauses ran unconditionally, so a small
+# tender with no contract chapter / no discount / no BOQ still collected
+# 未响应/未找到证据 alarms for subjects nobody asked about (round8: 6 FP).
+# Each rule: (tender_signal, bid_guard, action_when_absent, reason,
+#             guard_action_when_bid_volunteers_subject).
+#   tender_signal: regex searched in the TENDER text.
+#   bid_guard:     regex searched in the BID text; a hit keeps the clause
+#                  at full grade even if the tender is silent (the bid
+#                  introduced the subject, its consistency is checkable).
+#   action: "skip" (not judged, recorded) or "downgrade" (judged at P2).
+# Clauses not listed here are universal (identity, conditional promises,
+# residue...) and always run. Red-line-flavoured clauses (qualification,
+# seals, personnel identity) only ever downgrade, never skip: a tender
+# excerpt may simply not include the chapter that requires them.
+_GENERIC_BASE_GRADE = {"G01": "P0", "G02": "P0", "G08": "P0", "G14": "P0",
+                       "G15": "P0", "G19": "P0"}
+_GENERIC_PRUNE_RULES = {
+    # bare 合同总价 (payment base in a contract chapter) is NOT a bid
+    # pricing requirement -- signal needs 投标报价/限价/投标函 wording.
+    "G01": (r"投标报价|报价表|最高限价|限价|投标函|投标总价", r"总价|报价",
+            "downgrade", "招标无报价/限价信号", "keep"),
+    "G02": (r"分项|报价表|报价清单|工程量清单|汇总表",
+            r"分项|报价表|报价清单",
+            "skip", "招标无分项报价表/清单要求", "keep"),
+    "G03": (r"工程量清单|单价|综合单价",
+            r"单价.{0,12}(数量|合价)|数量.{0,12}单价",
+            "skip", "招标无工程量清单/单价要求", "keep"),
+    "G05": (r"优惠率|优惠|折扣|下浮", r"优惠率|折扣|下浮",
+            "skip", "招标无优惠率/折扣要求", "keep"),
+    "G08": (r"投标截止|截止时间|投标有效期",
+            r"投标日期|投标有效期|有效期\s*\d",
+            "downgrade", "招标无投标截止/投标有效期信号", "downgrade"),
+    "G07": (r"法定代表人|授权代表|授权委托|项目负责人",
+            r"法定代表人|授权代表|授权委托|项目负责人",
+            "downgrade", "招标无人员/授权信号", "keep"),
+    "G09": (r"工期|质保|服务期|缺陷责任|维护期",
+            r"工期|质保|服务期|免费维护",
+            "downgrade", "招标无期限口径", "keep"),
+    "G10": (r"附件", r"附件\s*\d|附件目录|详见附件",
+            "skip", "招标未要求附件", "keep"),
+    "G12": (r"业绩|同类项目|类似项目|类似工程",
+            r"业绩|同类项目|类似项目",
+            "skip", "招标无业绩要求", "keep"),
+    "G13": (r"项目负责人|人员|职称|注册.{0,4}师|项目经理",
+            r"项目负责人|项目经理|职称|专职|兼任",
+            "skip", "招标无人员要求", "keep"),
+    "G14": (r"资格|资质|许可证|信用|营业执照",
+            r"资质|资格|许可证|信用查询|营业执照",
+            "downgrade", "招标节选无资格/资质信号", "downgrade"),
+    "G15": (r"签章|盖章|签字|公章", r"签章|盖章|公章|签字",
+            "downgrade", "招标节选无签章要求", "downgrade"),
+    "G17": (r"报价清单|工程量清单|工作范围|服务范围|采购需求|分项报价",
+            r"报价清单|分项报价",
+            "downgrade", "招标无报价清单/工作范围口径", "downgrade"),
+    "G18": (r"信用|截图|查询.{0,6}(日期|时间|窗口)",
+            r"信用查询|信用.{0,4}截图",
+            "skip", "招标无信用查询/证明时效要求", "downgrade"),
+}
+# G19 needs a contract chapter, not a stray 合同 mention (a track-record
+# 合同签订 date must not switch it on): count distinct contract-business
+# subjects in the tender; >=2 keeps it, 1 downgrades, 0 skips -- unless
+# the bid itself volunteers contract-business terms (guard).
+_G19_TENDER_SUBJECTS = ["付款", "质保金", "保函", "违约金", "保密",
+                        "知识产权", "预付款", "履约保证", "争议解决",
+                        "索赔", "缺陷责任"]
+_G19_BID_GUARD = re.compile(r"付款节点|质保金|违约金|保函|保密|预付款|"
+                            r"知识产权|履约保证")
+
+
+def prune_generic(tender, bid):
+    """Return (clauses, pruning_record). clauses carry grade; record
+    lists every skipped/downgraded/narrowed clause with its reason."""
+    kept, skipped, downgraded, narrowed = [], [], [], []
+    for gid, text in GENERIC_CLAUSES:
+        grade = _GENERIC_BASE_GRADE.get(gid, "P1")
+        note = None
+        if gid == "G01" and not re.search(
+                _GENERIC_PRUNE_RULES["G01"][0], tender):
+            # Uniqueness is only checkable with >=2 stated totals; a
+            # lone volunteered total cannot contradict itself, and
+            # "cannot verify uniqueness" was a standing FP alarm.
+            totals = set(re.findall(
+                r"总价[：:为是]?\s*(?:人民币)?\s*(\d+(?:\.\d+)?)\s*万?元",
+                bid))
+            if len(totals) < 2:
+                downgraded.append({"id": gid, "action": "downgrade",
+                    "reason": "招标无报价/限价信号且标书仅一处总价，"
+                              "唯一性无从矛盾，降P2"})
+                grade = "P2"
+        elif gid == "G06":
+            # Name consistency needs >=2 stated bidder names (or a
+            # project number) to contradict; an excerpt naming nobody
+            # only manufactures 未找到证据.
+            names = set(re.findall(r"[\u4e00-\u9fff]{4,24}公司", bid))
+            if len(names) < 2 and not re.search(
+                    r"项目编号|招标编号", tender + bid):
+                downgraded.append({"id": gid, "action": "downgrade",
+                    "reason": "标书未出现两个可比对的投标人名称且无项目"
+                              "编号，一致性无从矛盾，降P2"})
+                grade = "P2"
+        if gid == "G19":
+            hits = [s for s in _G19_TENDER_SUBJECTS if s in tender]
+            if len(hits) >= 2:
+                pass
+            elif _G19_BID_GUARD.search(bid):
+                downgraded.append({"id": gid, "action": "downgrade",
+                    "reason": "招标合同商务信号弱（%s）但标书自报合同商务条款，降P2判定"
+                              % ("、".join(hits) or "无")})
+                grade = "P2"
+            elif len(hits) == 1:
+                downgraded.append({"id": gid, "action": "downgrade",
+                    "reason": "招标仅单项合同商务信号（%s），无合同章，降P2"
+                              % hits[0]})
+                grade = "P2"
+            else:
+                skipped.append({"id": gid, "action": "skip",
+                    "reason": "招标无合同章/合同商务信号且标书未自报合同商务条款"})
+                continue
+        elif gid in _GENERIC_PRUNE_RULES:
+            sig, guard, action, reason, guard_action = \
+                _GENERIC_PRUNE_RULES[gid]
+            if re.search(sig, tender):
+                pass
+            elif re.search(guard, bid):
+                # Bid introduced the subject. Internal-consistency
+                # clauses (guard_action=keep: itemised sums, track
+                # record, attachments...) stay at full grade -- a
+                # volunteered inconsistency is alarm-worthy even if
+                # the tender never asked. Requirement-compliance
+                # clauses (guard_action=downgrade: proof-chain
+                # completeness, credit-screenshot window...) drop to
+                # P2: with no tender requirement there is nothing to
+                # be non-compliant with, only something to note.
+                if guard_action == "downgrade":
+                    downgraded.append({"id": gid, "action": "downgrade",
+                        "reason": reason + "；标书自带该事项，降P2判定不跳过"})
+                    grade = "P2"
+            elif action == "skip":
+                skipped.append({"id": gid, "action": "skip",
+                    "reason": reason + "，标书亦无该事项，跳过"})
+                continue
+            else:
+                downgraded.append({"id": gid, "action": "downgrade",
+                                    "reason": reason + "，标书亦无该事项，降P2"})
+                grade = "P2"
+        # Narrowing: bundled sub-checks the tender does not impose must
+        # not manufacture 部分响应. The narrowed scope is appended to
+        # the clause text the model sees and recorded verbatim.
+        if gid == "G04" and not re.search(r"税率|含税|增值税", tender):
+            note = "招标未提税率/含税口径：税口径缺失不判负，只核大小写一致"
+        elif gid == "G06" and not re.search(r"项目编号|招标编号|采购编号",
+                                            tender):
+            note = "招标未给项目编号：编号缺失不判负，只核投标人/项目名称一致"
+        elif gid == "G08" and not re.search(r"投标有效期", tender):
+            note = "招标未规定投标有效期：有效期缺失不判负，只核投标日期不晚于截止"
+        elif gid == "G18" and not re.search(
+                r"(近|前|内)\s*\d+\s*(日|天|个月)|窗口|生成日期", tender):
+            note = "招标未规定证明生成时间窗口：截图日期新旧不判负"
+        if note:
+            narrowed.append({"id": gid, "action": "narrow", "reason": note})
+            text = text + "（口径收窄：" + note + "）"
+        kept.append({"id": gid, "text": text, "grade": grade})
+    record = {"mode": "pruned", "kept": [c["id"] for c in kept],
+              "skipped": skipped, "downgraded": downgraded,
+              "narrowed": narrowed}
+    return kept, record
+
+
+def generic_all():
+    """Unconditional 19 clauses (--generic-all, pre-spiral12 behaviour)."""
+    clauses = [{"id": i, "text": t,
+                "grade": _GENERIC_BASE_GRADE.get(i, "P1")}
+               for i, t in GENERIC_CLAUSES]
+    return clauses, {"mode": "all", "kept": [c["id"] for c in clauses],
+                     "skipped": [], "downgraded": [], "narrowed": []}
+
+
 REQ_HINT = re.compile(
     r"须|应|不得|禁止|★|▲|资格|限价|截止|评分|分值|有效期|保证金|"
     r"签章|盖章|签字|响应|提供|具备|不少于|不超过|无效|废标|否决|"
@@ -78,6 +269,12 @@ _PAGE_NOISE = re.compile(r"\[\[p\.\d+\]\]|^.*招标文件\s*$")
 # 减免 clauses produced most 未响应 noise on a non-consortium bid).
 _P2_HINT = re.compile(r"若为联合体|联合体牵头|开票信息|进口|减免|另行协商|"
                       r"另行签订|协助.*减免|资金协议")
+# round12 clean-bid FP 68/99: background/info sentences (项目编号/采购人/
+# 预算/招标方式) extracted as clauses and judged 部分响应. Info-only
+# clauses grade P2 (noted, not alarm) unless they carry a red line.
+_INFO_HINT = re.compile(r"项目编号|项目名称|采购人|招标人|预算金额|项目预算|"
+                        r"招标方式|采购方式|资金来源|项目概况|建设地点|"
+                        r"代理机构|联系人|联系电话")
 _P0_HINT = re.compile(r"★|▲|废标|无效|否决|资格|限价|截止|保证金|签章|"
                       r"盖章|违约金|保函|质保金|付款|保密|税率|工期|"
                       r"\d+(?:\.\d+)?\s*[%％]")
@@ -102,7 +299,8 @@ def _rejoin_wrapped(tender):
 
 
 def _grade(text):
-    if _P2_HINT.search(text) and not re.search(r"★|▲|废标|无效", text):
+    if (_P2_HINT.search(text) or _INFO_HINT.search(text)) \
+            and not re.search(r"★|▲|废标|无效|否决", text):
         return "P2"
     if _P0_HINT.search(text):
         return "P0"
@@ -143,7 +341,8 @@ def norm(s):
 SYSTEM = """你是审标语义判定员。逐条判定投标文件对招标条款的响应情况。
 判定口径（严格）：
 - 响应：标书有明确、完整、无条件对应的内容。
-- 部分响应：只回应了一部分，或回应含糊/缺关键数字/缺证明材料。
+- 部分响应：只回应了一部分，或回应含糊/缺关键数字/缺证明材料。判部分响应必须在 reason 指明具体缺哪个子项/数字/材料，指不出具体缺项就不得判部分响应。
+- 条款若为背景信息（项目编号/采购人/预算/招标方式等招标人事项）或定义性文字，投标人无响应义务，判「响应」并在 reason 注明不适用，不得判部分/未响应。
 - 未响应：标书完全没有对应内容，或只有空泛套话没有实质回应。
 - 矛盾：标书内部对同一事项给出互相冲突的说法/数字/身份，或与招标要求直接冲突。
 - 未找到证据：无法从给定文本判断（如需看原件图片）。
@@ -245,7 +444,10 @@ def main():
     ap.add_argument("--chunk-chars", type=int, default=0,
                     help=">0 强制长标书切分检索判定（每块字数）；"
                          "0=自动（标书>30000字启用3000字块）")
-    ap.add_argument("--no-generic", action="store_true")
+    ap.add_argument("--no-generic", action="store_true",
+                    help="不加通用条款清单")
+    ap.add_argument("--generic-all", action="store_true",
+                    help="通用条款19条全量无条件判定（关闭按招标信号裁剪）")
     a = ap.parse_args()
 
     tender = open(a.tender, encoding="utf-8", errors="replace").read()
@@ -257,8 +459,21 @@ def main():
         clauses = json.loads(open(a.clauses, encoding="utf-8").read())
     else:
         clauses = derive_clauses(tender)
-    if not a.no_generic:
-        clauses = clauses + [{"id": i, "text": t} for i, t in GENERIC_CLAUSES]
+    if a.no_generic:
+        pruning = {"mode": "none", "kept": [], "skipped":
+                   [{"id": i, "action": "skip", "reason": "--no-generic"}
+                    for i, _ in GENERIC_CLAUSES],
+                   "downgraded": [], "narrowed": []}
+    elif a.generic_all:
+        generic, pruning = generic_all()
+        clauses = clauses + generic
+    else:
+        generic, pruning = prune_generic(tender, bid)
+        clauses = clauses + generic
+    for rec in pruning["skipped"] + pruning["downgraded"] + \
+            pruning["narrowed"]:
+        print("[generic-prune] %s %s: %s"
+              % (rec["id"], rec["action"], rec["reason"]), file=sys.stderr)
 
     alarms = []
     if a.script_alarms:
@@ -304,8 +519,11 @@ def main():
     alarm_nums = set()
     for al in alarms:
         alarm_nums.update(sig_nums(al))
-    bad = 0
+    grade_of = {c["id"]: c.get("grade", "P1") for c in clauses}
+    bad = 0          # alarm-grade (P0/P1) non-响应 findings
+    noted = 0        # P2 non-响应 findings: judged & reported, no alarm
     for f in findings:
+        f["grade"] = grade_of.get(f.get("id"), "P1")
         ev = f.get("evidence") or ""
         # Evidence may splice two excerpts with ；— validate per segment,
         # else legitimate spliced evidence gets downgraded (measured
@@ -323,7 +541,10 @@ def main():
         nums = sig_nums(ev + " " + (f.get("reason") or ""))
         f["cross_script"] = bool(nums & alarm_nums) if alarms else False
         if f["verdict"] != "响应":
-            bad += 1
+            if f["grade"] == "P2":
+                noted += 1
+            else:
+                bad += 1
     summary = {"clauses": len(clauses),
                "grades": dict(Counter(c.get("grade", "-") for c in clauses)), "findings": len(findings),
                "missing_ids": missing, "extra_ids": extra, "dup_ids": dup,
@@ -332,6 +553,8 @@ def main():
                                        if f.get("evidence")
                                        and not f["evidence_valid"]),
                "cross_script": sum(1 for f in findings if f["cross_script"]),
+               "alarms": bad, "noted_p2": noted,
+               "generic_pruning": pruning,
                "pool_secs": secs, "chunk_chars": chunk_chars,
                "bid_chars": len(bid)}
     out = {"summary": summary, "clauses": clauses, "findings": findings,
@@ -340,7 +563,7 @@ def main():
         with open(a.out, "w", encoding="utf-8") as fh:
             json.dump(out, fh, ensure_ascii=False, indent=1)
     for f in findings:
-        print("%s [%s]%s %s" % (f.get("id"), f["verdict"],
+        print("%s(%s) [%s]%s %s" % (f.get("id"), f["grade"], f["verdict"],
                                 " [双路命中]" if f["cross_script"] else "",
                                 (f.get("reason") or "")[:120]))
     print(json.dumps(summary, ensure_ascii=False))

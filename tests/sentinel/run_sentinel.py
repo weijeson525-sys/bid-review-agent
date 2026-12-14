@@ -14,14 +14,20 @@ CASES = [
     ("check_date_chain.py", "date-chain-bad.txt", 2),   # 届满差一天必报
     ("check_date_chain.py", "date-chain-good.txt", 0),  # 减一天吻合不报
     ("degenerate_probe.py", "degenerate.txt", 2),       # 索要工具型退化
+    # round12 新雷型固化 (2026-12-14)
+    ("check_date_chain.py", "date-chain-inverted.txt", 2),  # 开工早于签订
+    ("check_consistency.py", "parts-sum-bad.txt", 2),   # 分项枚举合计≠总价
+    ("check_consistency.py", "parts-sum-good.txt", 0),  # 合计吻合不报
+    ("vote_merge.py", ["vote-count-a.json", "vote-count-b.json"], 2),  # 计数捕获
 ]
 
 
 def main() -> int:
     flips = 0
     for script, case, want in CASES:
-        r = subprocess.run([sys.executable, str(SCRIPTS / script),
-                            str(HERE / case)],
+        args = case if isinstance(case, list) else [case]
+        r = subprocess.run([sys.executable, str(SCRIPTS / script)]
+                           + [str(HERE / c) for c in args],
                            capture_output=True, text=True)
         ok = r.returncode == want
         flips += 0 if ok else 1
