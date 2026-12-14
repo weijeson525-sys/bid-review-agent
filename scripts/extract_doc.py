@@ -39,6 +39,22 @@ from xml.etree import ElementTree as ET
 W = "http://schemas.openxmlformats.org/wordprocessingml/2006/main"
 NS = {"w": W}
 UNREAD_RATIO_LIMIT = 0.10
+MAX_XML_BYTES = 100 * 1024 * 1024  # per XML part; zip-bomb guard
+MAX_TOTAL_BYTES = 500 * 1024 * 1024
+
+
+def _zip_read_capped(z, name):
+    info = z.getinfo(name)
+    if info.file_size > MAX_XML_BYTES:
+        raise RuntimeError(
+            f"{name} 解压后 {info.file_size} 字节超上限 {MAX_XML_BYTES}，拒绝抽取")
+    return z.read(name)
+
+
+def _zip_total_check(z):
+    total = sum(i.file_size for i in z.infolist())
+    if total > MAX_TOTAL_BYTES:
+        raise RuntimeError(f"包内解压总量 {total} 超上限 {MAX_TOTAL_BYTES}，拒绝抽取")
 
 
 class Result:
@@ -75,12 +91,59 @@ def extract_pdf(path: Path) -> Result:
     return Result("\n\n".join(out), warn, hard)
 
 
-def _run_visible(run) -> bool:
+def _vanish_on(rpr) -> bool:
+    """w:vanish present and not switched off (w:val=0/false/off)."""
+    if rpr is None:
+        return False
+    v = rpr.find(f"{{{W}}}vanish")
+    if v is None:
+        return False
+    return (v.get(f"{{{W}}}val") or "true").lower() not in ("0", "false", "off", "no")
+
+
+_STYLE_VANISH = {}
+
+
+def _load_styles(z, names):
+    """styleId -> vanish, following basedOn chains (audit: style-level
+    hidden text must not become fake evidence)."""
+    styles = {}
+    if "word/styles.xml" not in names:
+        return styles
+    root = ET.fromstring(_zip_read_capped(z, "word/styles.xml"))
+    raw = {}
+    for st in root.iter(f"{{{W}}}style"):
+        sid = st.get(f"{{{W}}}styleId")
+        if not sid:
+            continue
+        based = st.find(f"{{{W}}}basedOn")
+        raw[sid] = (based.get(f"{{{W}}}val") if based is not None else None,
+                    _vanish_on(st.find(f"{{{W}}}rPr")))
+    def resolve(sid, seen=()):
+        if sid in styles:
+            return styles[sid]
+        if sid not in raw or sid in seen:
+            return False
+        base_id, own = raw[sid]
+        styles[sid] = own or (resolve(base_id, seen + (sid,)) if base_id else False)
+        return styles[sid]
+    for sid in raw:
+        resolve(sid)
+    return styles
+
+
+def _run_visible(run, para_style=None) -> bool:
     rpr = run.find(f"{{{W}}}rPr")
+    if _vanish_on(rpr):
+        return False
+    if rpr is not None:
+        rs = rpr.find(f"{{{W}}}rStyle")
+        if rs is not None and _STYLE_VANISH.get(rs.get(f"{{{W}}}val")):
+            return False
+    if para_style and _STYLE_VANISH.get(para_style):
+        return False
     if rpr is None:
         return True
-    if rpr.find(f"{{{W}}}vanish") is not None:
-        return False
     color = rpr.find(f"{{{W}}}color")
     if color is not None:
         val = (color.get(f"{{{W}}}val") or "").upper()
@@ -94,11 +157,17 @@ def _run_visible(run) -> bool:
 
 def _para_text(para, hidden_counter):
     parts = []
+    pstyle = None
+    ppr = para.find(f"{{{W}}}pPr")
+    if ppr is not None:
+        ps = ppr.find(f"{{{W}}}pStyle")
+        if ps is not None:
+            pstyle = ps.get(f"{{{W}}}val")
     for run in para.iter(f"{{{W}}}r"):
         t = "".join(x.text or "" for x in run.iter(f"{{{W}}}t"))
         if not t:
             continue
-        if _run_visible(run):
+        if _run_visible(run, pstyle):
             parts.append(t)
         else:
             hidden_counter.append(t)
@@ -118,10 +187,23 @@ def _docx_part_text(xml_bytes, hidden):
 def extract_docx(path: Path) -> Result:
     hidden, out, n = [], [], 0
     with zipfile.ZipFile(path) as z:
+        _zip_total_check(z)
         names = z.namelist()
-        root = ET.fromstring(z.read("word/document.xml"))
+        global _STYLE_VANISH
+        _STYLE_VANISH = _load_styles(z, names)
+        root = ET.fromstring(_zip_read_capped(z, "word/document.xml"))
         body = root.find(f"{{{W}}}body")
-        children = list(body) if body is not None else []
+        def walk(children):
+            # Content controls (w:sdt) wrap real paragraphs/tables;
+            # descend instead of silently dropping them (audit).
+            for child in children:
+                if child.tag == f"{{{W}}}sdt":
+                    content = child.find(f"{{{W}}}sdtContent")
+                    if content is not None:
+                        yield from walk(list(content))
+                else:
+                    yield child
+        children = list(walk(list(body))) if body is not None else []
         for child in children:
             if child.tag == f"{{{W}}}p":
                 t = _para_text(child, hidden)
@@ -149,7 +231,7 @@ def extract_docx(path: Path) -> Result:
         for prefix, label in part_labels:
             for name in sorted(x for x in names if x.startswith(prefix)
                                and x.endswith(".xml")):
-                lines = _docx_part_text(z.read(name), hidden)
+                lines = _docx_part_text(_zip_read_capped(z, name), hidden)
                 for t in lines:
                     n += 1
                     out.append(f"[[¶{n}]] [[{label}]] {t}")
@@ -179,19 +261,44 @@ def _xlsx_sheets(path: Path):
     S = "http://schemas.openxmlformats.org/spreadsheetml/2006/main"
     R = "http://schemas.openxmlformats.org/officeDocument/2006/relationships"
     with zipfile.ZipFile(path) as z:
+        _zip_total_check(z)
         names = set(z.namelist())
         shared = []
         if "xl/sharedStrings.xml" in names:
-            root = ET.fromstring(z.read("xl/sharedStrings.xml"))
+            root = ET.fromstring(_zip_read_capped(z, "xl/sharedStrings.xml"))
             for si in root.findall(f"{{{S}}}si"):
                 shared.append("".join(t.text or ""
                                       for t in si.iter(f"{{{S}}}t")))
-        wb = ET.fromstring(z.read("xl/workbook.xml"))
+        wb = ET.fromstring(_zip_read_capped(z, "xl/workbook.xml"))
         rels = {}
         if "xl/_rels/workbook.xml.rels" in names:
-            rr = ET.fromstring(z.read("xl/_rels/workbook.xml.rels"))
+            rr = ET.fromstring(_zip_read_capped(z, "xl/_rels/workbook.xml.rels"))
             for rel in rr:
                 rels[rel.get("Id")] = rel.get("Target")
+        # Number formats: date/currency formats change meaning of the
+        # raw serial/number; annotate instead of dropping (audit).
+        num_fmts, cell_xfs = {}, []
+        if "xl/styles.xml" in names:
+            sroot = ET.fromstring(_zip_read_capped(z, "xl/styles.xml"))
+            for nf in sroot.iter(f"{{{S}}}numFmt"):
+                num_fmts[nf.get("numFmtId")] = nf.get("formatCode") or ""
+            xfs = sroot.find(f"{{{S}}}cellXfs")
+            if xfs is not None:
+                for xf in xfs.findall(f"{{{S}}}xf"):
+                    cell_xfs.append(xf.get("numFmtId") or "0")
+        _BUILTIN_DATE = {str(i) for i in range(14, 23)} | {"27", "28", "29",
+                        "30", "31", "36", "45", "46", "47", "50", "57"}
+        def fmt_note(c):
+            idx = c.get("s")
+            if idx is None or not idx.isdigit() or int(idx) >= len(cell_xfs):
+                return ""
+            fid = cell_xfs[int(idx)]
+            code = num_fmts.get(fid, "")
+            if fid in _BUILTIN_DATE or re.search(r"yyyy|yy[-/]|mm[-/]dd|dd[-/]", code):
+                return "date"
+            if code and code.lower() != "general":
+                return code
+            return ""
         sheets = []
         for sh in wb.iter(f"{{{S}}}sheet"):
             name = sh.get("name") or "?"
@@ -202,10 +309,21 @@ def _xlsx_sheets(path: Path):
                 target = "xl/" + target
             rows = []
             if target in names:
-                sroot = ET.fromstring(z.read(target))
+                sroot = ET.fromstring(_zip_read_capped(z, target))
                 for row in sroot.iter(f"{{{S}}}row"):
                     cells = []
                     for c in row.findall(f"{{{S}}}c"):
+                        # Preserve column coordinates: pad skipped
+                        # empty columns so 数量 cannot pose as 单价.
+                        ref = c.get("r") or ""
+                        col = 0
+                        for ch in ref:
+                            if ch.isalpha():
+                                col = col * 26 + (ord(ch.upper()) - 64)
+                            else:
+                                break
+                        while col and len(cells) < col - 1:
+                            cells.append("")
                         t = c.get("t")
                         f = c.find(f"{{{S}}}f")
                         v = c.find(f"{{{S}}}v")
@@ -222,6 +340,16 @@ def _xlsx_sheets(path: Path):
                         if f is not None:
                             val = (f"[公式:={f.text or ''} "
                                    f"缓存值={val or '无'}]")
+                        note = fmt_note(c)
+                        if note == "date" and re.fullmatch(r"\d+(\.\d+)?", str(val).strip()):
+                            from datetime import date as _date, timedelta as _td
+                            try:
+                                d = _date(1899, 12, 30) + _td(days=int(float(val)))
+                                val = f"{val} [日期格式={d.isoformat()}]"
+                            except (ValueError, OverflowError):
+                                val = f"{val} [日期格式]"
+                        elif note:
+                            val = f"{val} [格式:{note}]"
                         cells.append(str(val).strip())
                     if any(cells):
                         rows.append((row.get("r") or "?",
@@ -320,6 +448,11 @@ def extract_zip(path: Path, depth=0) -> Result:
                     out.append(f"[[文件:{name}]]\n{res.text}")
                     warn += res.warn
                     hard = hard or res.hard_fail
+                    member_body = re.sub(r"\[\[[^\]]+\]\]", "", res.text).strip()
+                    if len(member_body) < 20:
+                        warn.append(f"ZIP-MEMBER-EMPTY {path}: {name} "
+                                    f"抽取文本<20字，单独未核（不被合并正文稀释）")
+                        hard = True
                 except Exception as e:  # noqa: BLE001
                     out.append(f"[[文件:{name}]] [[抽取失败]] {e}")
                     warn.append(f"ZIP-MEMBER-FAIL {path}: {name}: {e}")

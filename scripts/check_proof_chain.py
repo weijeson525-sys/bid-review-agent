@@ -135,6 +135,8 @@ def check_persons(text, deadline, require_social):
                 missing.append("证书编号")
             if expiry_ok is False:
                 missing.append("证书有效期不覆盖截止")
+            elif deadline and expiry_ok is None:
+                missing.append("证书有效期未核（未提取到日期）")
             if require_social and not social:
                 missing.append("社保缴纳证明")
             persons.append({"role": role, "name": name, "cert": cert,
@@ -151,8 +153,14 @@ def check_qual(text, deadline, bidder):
         present = bool(hit_lines)
         subject_ok = None
         if bidder and present:
-            subject_ok = any(bidder in ln or bidder[:4] in ln
-                             for ln in hit_lines) or bidder in text
+            # Subject must appear on the proof line itself (or the next
+            # line, table layout); bidder appearing anywhere in the bid
+            # proves nothing about this ring (audit H10).
+            ctx = list(hit_lines)
+            for i, ln in enumerate(lines):
+                if rx.search(ln) and i + 1 < len(lines):
+                    ctx.append(lines[i + 1])
+            subject_ok = any(bidder in ln for ln in ctx)
         expiry_ok = None
         if deadline and present:
             ds = []
@@ -167,8 +175,12 @@ def check_qual(text, deadline, bidder):
                         ds += [d for d, _ in find_dates(lines[i + 1])]
             expiry_ok = any(d >= deadline for d in ds) if ds else None
         status = "齐" if present else "缺环"
-        if present and expiry_ok is False:
+        if present and subject_ok is False:
+            status = "主体不一致（证明未见投标人名称）"
+        elif present and expiry_ok is False:
             status = "有效期不覆盖截止"
+        elif present and deadline and expiry_ok is None:
+            status = "有效期未核（未提取到日期）"
         rings.append({"ring": name, "present": present,
                       "subject_ok": subject_ok, "expiry_covers": expiry_ok,
                       "status": status,

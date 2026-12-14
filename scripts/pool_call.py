@@ -153,6 +153,10 @@ def chat(messages, max_tokens=8000, timeout=900, retries=2, model=None):
             raise PoolRateLimit(
                 f"号池 {res['status']} 立停（不重试）: {res.get('error', '')[:200]}")
         if res.get("status") == 200 and res.get("content"):
+            if res.get("finish_reason") == "length":
+                # Truncated generation is not a complete answer.
+                raise PoolError("号池回答被截断（finish_reason=length），"
+                                "判不完整，不当成功；加大 max_tokens 重跑")
             return res
         last = f"status={res.get('status')} err={res.get('error', '')[:200]}"
         time.sleep(5 * (attempt + 1))

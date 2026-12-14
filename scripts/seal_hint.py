@@ -31,6 +31,9 @@ def main():
     for m in re.finditer(r"\[\[p\.(\d+)\]\](.*?)(?=\[\[p\.\d+\]\]|\Z)",text,re.S):
         if any(k in m.group(2) for k in ("盖章","签字","签章","公章")):
             demand[int(m.group(1))]=True
+    if not re.search(r"\[\[p\.\d+\]\]", text):
+        print("抽取文本无 [[p.N]] 页码标记，签章需求无法映射到页，未核（先用 extract_doc 抽取）", file=sys.stderr)
+        return 2
     flagged=0
     with tempfile.TemporaryDirectory() as td:
         r=subprocess.run(["pdftoppm","-r","60",a.pdf,f"{td}/pg"],capture_output=True)

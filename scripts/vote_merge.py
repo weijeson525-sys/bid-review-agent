@@ -42,6 +42,7 @@ def main() -> int:
             flags.append(f"计数不符 {path}: summary声称{claimed} "
                          f"实际{len(findings)} (首行冻结嫌疑)")
         seen = set()
+        source_rows = {}
         for fd in findings:
             if not fd.get("id") or fd.get("verdict") not in STRICT:
                 flags.append(f"非法判定条目 {path}: id={fd.get('id')!r} "
@@ -52,17 +53,32 @@ def main() -> int:
                 flags.append(f"重复条目 {path} {fd.get('id')} 已去重")
                 continue
             seen.add(key)
-            per_clause.setdefault(fd.get("id"), []).append(fd)
+            # One vote per source per clause (audit H11): multiple
+            # findings from the same input collapse to its strictest
+            # verdict instead of manufacturing a majority.
+            prev = source_rows.get(fd.get("id"))
+            if prev is not None:
+                flags.append(f"同源多票 {path} {fd.get('id')}: 合并为一票（取严）")
+                if STRICT[fd["verdict"]] <= STRICT[prev["verdict"]]:
+                    continue
+            source_rows[fd.get("id")] = fd
+        for cid, fd in source_rows.items():
+            per_clause.setdefault(cid, []).append(fd)
     merged = []
     for cid in sorted(per_clause, key=lambda x: str(x)):
         rows = per_clause[cid]
         votes = Counter(r.get("verdict") for r in rows)
         top = max(votes.values())
         winners = [v for v, c in votes.items() if c == top]
-        verdict = max(winners, key=lambda v: STRICT.get(v, -1))
         tie = len(winners) > 1
-        if tie:
-            flags.append(f"平票 {cid}: {dict(votes)} 取严={verdict} 人工优先")
+        # Absolute majority required (audit H12): a 2/5 plurality is
+        # not a win -- resolve strictest and flag for human review.
+        if top * 2 > len(rows) and not tie:
+            verdict = winners[0]
+        else:
+            verdict = max(votes, key=lambda v: STRICT.get(v, -1))
+            flags.append(f"无绝对多数 {cid}: {dict(votes)} "
+                         f"（{len(rows)}源）取严={verdict} 人工优先")
         merged.append({"id": cid, "verdict": verdict, "votes": dict(votes),
                        "tie": tie,
                        "evidence": [r.get("evidence") for r in rows],

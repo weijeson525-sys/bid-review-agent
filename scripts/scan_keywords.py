@@ -169,6 +169,8 @@ def drop_reason(cat, kw, line, nxt_line):
         return "段末粘连标题"
     if re.search(r"（正本或副本）$", own) and len(own) <= 20:
         return "标题/表单标签"
+    if re.search(r"(须|应|必须|不得|禁止)(提交|提供|附|出具|缴纳)", own):
+        return None  # obligation sentence, not a form title
     if not (cat == "实质性标记" and ("★" in own or "▲" in own)):
         if len(own) <= 24 and not any(c in own for c in CONSEQ) \
                 and not re.search(r"得\d+(\.\d+)?分|满分", own):
@@ -194,14 +196,16 @@ def scan(text: str, raw_mode: bool = False) -> list[dict]:
             location = m.group(1)
         line = raw_line if raw_mode else MARKER.sub("", raw_line)
         own = _norm(line)
-        if len(own) < 4:
-            continue
         nxt_raw = lines[i + 1] if i + 1 < len(lines) else ""
         nxt = nxt_raw if raw_mode else MARKER.sub("", nxt_raw)
         joined = own + _norm(nxt)
+        if len(own) < 2:
+            continue
         for cat, words in CATEGORIES.items():
+            # Two-char keywords split across lines （不得\n分包） count
+            # when they truly cross the boundary (audit recall group).
             matched = [w for w in words
-                       if w in own or (len(w) >= 3 and w in joined)]
+                       if w in own or _crossing(own, _norm(nxt), w)]
             if not matched:
                 continue
             if not raw_mode:
@@ -219,7 +223,7 @@ def scan(text: str, raw_mode: bool = False) -> list[dict]:
                 "keywords": matched,
                 "location": location,
                 "line": i + 1,
-                "text": line.strip()[:200],
+                "text": line.strip()[:1000],
             })
     scan.dropped = dropped
     if raw_mode:

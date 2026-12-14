@@ -113,7 +113,9 @@ def extract(text):
         name = clean_name(name)
         if not name_ok(name) or score <= 0 or score > 100:
             return
-        key = (name, score)
+        # Row identity includes line: same name+score on different
+        # lines are distinct rows, not duplicates (audit H14).
+        key = (name, score, i)
         if key not in seen_cat:
             seen_cat.add(key)
             cats.append({"page": pages[i], "name": name, "score": score,
@@ -125,7 +127,7 @@ def extract(text):
             return
         if not name_ok(name):
             name = "条目(名待核)"
-        key = (name, score)
+        key = (name, score, i)
         if key not in seen_item:
             seen_item.add(key)
             items.append({"page": pages[i], "name": name, "score": score,
@@ -398,7 +400,7 @@ def extract(text):
         dedup_cats.append(c)
     cats[:] = dedup_cats
     seen_cat.clear()
-    seen_cat.update((c["name"], c["score"]) for c in cats)
+    seen_cat.update((c["name"], c["score"], c["line"]) for c in cats)
     # category-shaped items are parents, not leaves: move to cats
     items = [it for it in items if not any(
         it["score"] == c["score"] and it["score"] >= 20
@@ -422,6 +424,11 @@ def extract(text):
 def gate(anchors, cats, items):
     """Quantified finalization gate. Returns (final, reason)."""
     fails = []
+    anchor_vals = sorted({a[2] for a in anchors})
+    if len(anchor_vals) > 1:
+        # Conflicting total anchors (e.g. an example total vs the real
+        # one) block finalization instead of picking nearest-100 (H13).
+        fails.append(f"总分锚点冲突{anchor_vals}，须人工确认真实总分")
     cat_sum = sum(c["score"] for c in cats)
     item_sum = sum(i["score"] for i in items)
     if anchors:

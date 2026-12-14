@@ -1,5 +1,27 @@
 # Changelog
 
+## 1.15.0 — 2026-12-14
+
+- 代码审计待拍板 10 组落地（老板批准）：①金额万元全脚本 Decimal
+  归一化（总价/分项/枚举/表格/保证金/G01，超限价漏报修复）；
+  ②semantic_lane 空证据响应降级、norm 保小数点/负号、_grade 实质词
+  优先、去重数字不同不合并、短★条款保留/长条款不截断、证据短片段
+  全回查、P2 无效证据 exit 2、SYSTEM 数字口径与确定性车道对齐；
+  ③vote_merge 按来源一票+绝对多数（无多数取严+人工标记）；
+  ④score_matrix 锚点冲突阻断定稿、同名同分保留行身份；
+  ⑤proof_chain 主体不一致/有效期未核进 problems、去弱化条件；
+  ⑥date_chain 最近届满配对全报（>366 天不再静默）；
+  ⑦check_amounts 最近邻配对；⑧召回组（scan 跨行两字词/义务句不作
+  标题/去重全长、dedup 断行拼接、diff 短报价行、star 实质判定、
+  visual/seal 无页码标记与 pdfimages/OCR 失败 fail-closed、OCR 新增
+  条款段级判定）；⑨extract_doc 完整性（sdt 抽取、样式 vanish 继承、
+  w:val=0 开关、XLSX 列坐标保留+日期/格式标注、ZIP 成员空检、
+  XML 解压上限）；⑩SKILL 本地处理承诺与号池出机统一为显式授权门、
+  pool_call finish_reason=length 判不完整。
+- 验证：哨兵 7/7 + 新增 4 例固化（万元超限价/大小写最近邻/
+  同源多票/届满>366 天）共 11/11，prune 0 fail，合成反例逐组复测。
+  只改代码流程，未碰真实标书。
+
 ## 1.14.0 — 2026-12-14
 
 - 螺旋 round12（文博类合成 12 雷：日期链4/计数4/逐子项4，

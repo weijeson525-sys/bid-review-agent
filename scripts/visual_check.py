@@ -167,6 +167,8 @@ def image_coverage(pdf):
             page_w, page_h = float(m.group(1)) / 72, float(m.group(2)) / 72
     r = subprocess.run(["pdfimages", "-list", pdf],
                        capture_output=True, text=True)
+    if r.returncode != 0:
+        return None  # tool failure is not coverage 0 (audit)
     cov = {}
     for ln in r.stdout.splitlines()[2:]:
         p = ln.split()
@@ -205,8 +207,11 @@ from rapidocr_onnxruntime import RapidOCR
 e = RapidOCR()
 out = {}
 for f in sys.argv[1:]:
-    r, _ = e(f)
-    out[f] = "".join(x[1] for x in r) if r else ""
+    try:
+        r, _ = e(f)
+        out[f] = "".join(x[1] for x in r) if r else ""
+    except Exception:
+        out[f] = None
 print(json.dumps(out, ensure_ascii=False))
 """
 
@@ -230,7 +235,7 @@ def run_ocr(pngs):
         for png in pngs:
             o = subprocess.run([tess, png, "stdout", "-l", "chi_sim+eng"],
                                capture_output=True, text=True)
-            out[png] = o.stdout
+            out[png] = o.stdout if o.returncode == 0 else None
         return out, "tesseract"
     return None, "无RapidOCR(未装或BID_OCR_PYTHON未指)且无tesseract"
 
@@ -286,9 +291,13 @@ def main():
                     help=" flagged签章页发号池视觉模型复核（显式开关）")
     ap.add_argument("--pool-max", type=int, default=6)
     a = ap.parse_args()
-    ptxt = page_texts(read_input(a.txt))
+    raw_text = read_input(a.txt)
+    ptxt = page_texts(raw_text)
     coverage = image_coverage(a.pdf)
     flags, ocr_candidates, vision_pages = [], [], []
+    if not ptxt:
+        print("抽取文本无 [[p.N]] 页码标记，签章需求无法映射到页，未核")
+        flags.append((0, "无页码标记，签章需求映射失效"))
     with tempfile.TemporaryDirectory() as td:
         r = subprocess.run(["pdftoppm", "-r", "72", a.pdf, td + "/pg"],
                            capture_output=True)
@@ -351,12 +360,14 @@ def main():
             skipped = len(ocr_candidates) - len(todo)
             pngs = []
             for i in todo:
-                subprocess.run(["pdftoppm", "-r", "150", "-f", str(i),
-                                "-l", str(i), "-png", a.pdf,
-                                "%s/ocr%d" % (td, i)], capture_output=True)
+                r = subprocess.run(["pdftoppm", "-r", "150", "-f", str(i),
+                                    "-l", str(i), "-png", a.pdf,
+                                    "%s/ocr%d" % (td, i)], capture_output=True)
                 cand = sorted(Path(td).glob("ocr%d*.png" % i))
-                if cand:
+                if cand and r.returncode == 0:
                     pngs.append((i, str(cand[0])))
+                else:
+                    flags.append((i, "OCR渲染失败，图片藏字未核"))
             texts, engine = run_ocr([p for _, p in pngs])
             if texts is None:
                 todo = [i for _, i in ocr_candidates]
@@ -375,9 +386,21 @@ def main():
                 if skipped:
                     flags.append((0, "OCR超上限 %d 页未核" % skipped))
                 for i, png in pngs:
-                    ocr = texts.get(png, "")
+                    ocr = texts.get(png)
+                    if ocr is None:
+                        flags.append((i, "OCR识别失败，图片藏字未核"))
+                        continue
                     new_hits = [k for k in OCR_KEYWORDS
                                 if k in ocr and k not in ptxt.get(i, "")]
+                    # Segment-level: a new clause containing a keyword
+                    # already present elsewhere on the page still counts.
+                    page_norm = re.sub(r"\s+", "", ptxt.get(i, ""))
+                    new_segs = [seg for seg in re.split(r"[。；;]", ocr)
+                                if any(k in seg for k in OCR_KEYWORDS)
+                                and re.sub(r"\s+", "", seg)
+                                and re.sub(r"\s+", "", seg) not in page_norm]
+                    if new_segs and not new_hits:
+                        new_hits = ["新增条款:" + new_segs[0].strip()[:40]]
                     seal_tok = [k for k in ("专用章",)
                                 if k in ocr and k not in ptxt.get(i, "")]
                     print("  OCR p.%d 字数=%d 新增红线词=%s%s"
@@ -390,7 +413,8 @@ def main():
         if a.pool_vision and vision_pages:
             pool_vision(a.pdf, vision_pages, td, a.pool_max)
     if coverage is None:
-        print("pdfimages 缺失：无法清点内嵌图片，图片藏字未核（降级：人工看图）")
+        print("pdfimages 缺失/失败：无法清点内嵌图片，图片藏字未核（人工看图）")
+        flags.append((0, "pdfimages缺失/失败，图片清点未核"))
     print("flags: %d（章形为尺寸/形状候选判定，真伪与章面身份须人工或"
           "视觉模型确认）" % len(flags))
     return 2 if flags else 0

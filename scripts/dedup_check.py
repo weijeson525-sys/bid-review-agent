@@ -18,15 +18,31 @@ MARKER = re.compile(r"\[\[(p\.\d+|¶\d+|L\d+)\]\]")
 
 
 def paragraphs(text: str) -> list[tuple[str, str]]:
-    out, loc = [], "?"
+    """Join wrapped lines into paragraphs (blank-line / marker
+    separated) so identical text broken across short physical lines
+    is still compared (audit recall group)."""
+    out, loc, buf, buf_loc = [], "?", [], "?"
+    def flush():
+        s = "".join(buf)
+        if len(s) >= 20:
+            out.append((buf_loc, s))
+        buf.clear()
     for line in text.splitlines():
         m = MARKER.search(line)
         if m:
+            flush()
             loc = m.group(1)
             line = MARKER.sub("", line)
         s = re.sub(r"\s+", "", line)
-        if len(s) >= 30:
-            out.append((loc, s))
+        if not s:
+            flush()
+            continue
+        if not buf:
+            buf_loc = loc
+        buf.append(s)
+        if s.endswith(("。", "；", ";")) and len("".join(buf)) >= 30:
+            flush()
+    flush()
     return out
 
 

@@ -19,6 +19,11 @@ CASES = [
     ("check_consistency.py", "parts-sum-bad.txt", 2),   # 分项枚举合计≠总价
     ("check_consistency.py", "parts-sum-good.txt", 0),  # 合计吻合不报
     ("vote_merge.py", ["vote-count-a.json", "vote-count-b.json"], 2),  # 计数捕获
+    # audit batch1 pending (2026-12-14)
+    ("check_consistency.py", ["money-wan-overlimit.txt", "--limit", "990000"], 2),  # 万元超限价
+    ("check_amounts.py", "amounts-nearest.txt", 2),  # 最近邻配对
+    ("check_date_chain.py", "date-chain-far.txt", 2),  # 届满差>366天
+    ("vote_merge.py", ["vote-same-source.json", "vote-other.json"], 2),  # 同源一票+无绝对多数
 ]
 
 
@@ -27,7 +32,9 @@ def main() -> int:
     for script, case, want in CASES:
         args = case if isinstance(case, list) else [case]
         r = subprocess.run([sys.executable, str(SCRIPTS / script)]
-                           + [str(HERE / c) for c in args],
+                           + [str(HERE / c) if not c.startswith("--")
+                              and not c.replace(".", "").isdigit() else c
+                              for c in args],
                            capture_output=True, text=True)
         ok = r.returncode == want
         flips += 0 if ok else 1

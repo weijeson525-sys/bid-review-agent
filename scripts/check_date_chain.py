@@ -79,6 +79,7 @@ def main() -> int:
             periods.append((lab, months, n if unit in ("天", "日") else 0,
                             m.group(0)[:60]))
     if periods and starts and ends:
+        reported = set()
         for lab, months, days, ctx in periods:
             want = (["竣工", "验收", "交付"] if lab != "有效期"
                     else ["签订", "生效", "签发", "起算"])
@@ -86,15 +87,19 @@ def main() -> int:
             for slab, sdt, _ in cand:
                 expect = (add_months(sdt, months) if months
                           else sdt + timedelta(days=days)) - timedelta(days=1)
-                for elab, edt, ectx in ends:
-                    if edt == expect:
-                        print(f"OK {lab} 起算{slab}{sdt} 届满{edt} "
-                              f"(减一天规则吻合)")
-                    elif abs((edt - expect).days) <= 366:
-                        print(f"RISK {lab}届满日不符: 起算{slab}{sdt} + "
-                              f"{ctx} 应届满{expect}(减一天), 文中{elab}{edt} "
-                              f"差{(edt - expect).days}天 | {ectx}")
-                        risks += 1
+                # Pair with the NEAREST claimed end only, so multiple
+                # periods do not cross-fire; but report any mismatch
+                # however large (audit H9: >366d used to pass silently).
+                elab, edt, ectx = min(ends, key=lambda e: abs((e[1] - expect).days))
+                if edt == expect:
+                    print(f"OK {lab} 起算{slab}{sdt} 届满{edt} "
+                          f"(减一天规则吻合)")
+                elif (lab, expect, edt) not in reported:
+                    reported.add((lab, expect, edt))
+                    print(f"RISK {lab}届满日不符: 起算{slab}{sdt} + "
+                          f"{ctx} 应届满{expect}(减一天), 文中{elab}{edt} "
+                          f"差{(edt - expect).days}天 | {ectx}")
+                    risks += 1
     elif periods:
         print(f"未核 日期链三件不全: 期限{len(periods)} 起算日{len(starts)} "
               f"届满日{len(ends)} (缺件不猜, 人工核)")

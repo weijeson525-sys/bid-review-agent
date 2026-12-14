@@ -43,7 +43,9 @@ def extract_star(text):
                             and len(nxt) < 60 \
                             and not re.match(r"^\d+[、.．]", nxt):
                         body = body + nxt
-                if DEFN.search(ln) or len(body) < 4:
+                substantive = bool(re.search(
+                    r"\d+\s*(个月|天|年|%|万元|元)|须|应|不得|必须", body))
+                if (DEFN.search(ln) and not substantive) or len(body) < 4:
                     kind = "定义/引用"
                 elif RULE.search(ln):
                     kind = "证明材料总则"
@@ -55,7 +57,7 @@ def extract_star(text):
                              "响应位置": "", "偏离结论": ""})
     seen, out = set(), []
     for r in rows:
-        k = (r["符号"], r["位置"], re.sub(r"\s", "", r["条款原文"])[:40])
+        k = (r["符号"], r["位置"], re.sub(r"\s", "", r["条款原文"]))
         if k not in seen:
             seen.add(k)
             out.append(r)

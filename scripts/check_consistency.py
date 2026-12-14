@@ -7,9 +7,27 @@ Usage: check_consistency.py BID.txt [--limit 8389200] [--duration 80]
        [--validity 90] [--project-no 豫财招标采购-2025-270]
 Exit 2 on any inconsistency."""
 import argparse, re, sys
+from decimal import Decimal
 from collections import defaultdict
 from _guard import read_input
 MARKER = re.compile(r"\[\[(p\.\d+|¶\d+|L\d+)\]\]")
+def money(v, unit):
+    """Normalize an amount to yuan as Decimal （万元 x10000)."""
+    d = Decimal(v.replace(",", ""))
+    return d * 10000 if unit == "万元" else d
+
+
+def collect2(lines, pat):
+    """collect() variant returning (value, unit, loc, evidence)."""
+    out, loc = [], "?"
+    for l in lines:
+        m = MARKER.search(l)
+        if m: loc = m.group(1)
+        for mm in re.finditer(pat, l):
+            out.append((mm.group(1), mm.group(2), loc, l.strip()[:80]))
+    return out
+
+
 def collect(lines, pat):
     out = []
     loc = "?"
@@ -27,34 +45,40 @@ def main():
     a = ap.parse_args(); lines = [re.sub(r"\s+", " ", l) for l in read_input(a.file).splitlines()]; bad = 0
     def flag(msg):
         nonlocal bad; print("RISK " + msg); bad += 1
-    totals = collect(lines, r"(?:投标总报价|投标总价|总报价|投标报价|总价)[^\d，。；]{0,12}([\d,]+(?:\.\d+)?)\s*(?:万元|元)")
-    vals = {float(v.replace(",", "")) for v, _, _ in totals}
-    if len(vals) > 1: flag(f"总价不唯一: {sorted(vals)} 证据 {totals}")
-    if a.limit and vals and max(vals) > a.limit:
-        flag(f"超最高限价: {max(vals):,.2f} > {a.limit:,.2f}")
-    subs = collect(lines, r"分项(?:报价)?(?:汇总|合计)[^\d，。；]{0,10}([\d,]+(?:\.\d+)?)\s*(?:万元|元)")
-    for v, loc, _e in subs:
-        if vals and float(v.replace(",", "")) not in vals:
-            flag(f"分项汇总 {v} != 总价 {sorted(vals)}")
-    fees = collect(lines, r"[\u4e00-\u9fff]{2,8}费[：:]\s*([\d,]+(?:\.\d+)?)\s*元")
-    part_vals = [float(v.replace(",", "")) for v, _, _ in fees]
-    if len(part_vals) >= 2 and vals and abs(sum(part_vals) - min(vals)) > 0.01 and abs(sum(part_vals) - max(vals)) > 0.01:
+    # All money normalized to yuan (Decimal) before any comparison:
+    # 100万元 and 1000000元 are the same total; 100万元 vs --limit
+    # 990000 must flag over-limit (audit H8).
+    totals = collect2(lines, r"(?:投标总报价|投标总价|总报价|投标报价|总价)[^\d，。；]{0,12}([\d,]+(?:\.\d+)?)\s*(万元|元)")
+    vals = {money(v, u) for v, u, _, _ in totals}
+    if len(vals) > 1: flag(f"总价不唯一（元）: {sorted(vals)} 证据 {totals}")
+    if a.limit and vals and max(vals) > Decimal(str(a.limit)):
+        flag(f"超最高限价: {max(vals):,.2f}元 > {a.limit:,.2f}元")
+    subs = collect2(lines, r"分项(?:报价)?(?:汇总|合计)[^\d，。；]{0,10}([\d,]+(?:\.\d+)?)\s*(万元|元)")
+    for v, u, loc, _e in subs:
+        if vals and money(v, u) not in vals:
+            flag(f"分项汇总 {v}{u}（={money(v, u)}元） != 总价 {sorted(vals)}元")
+    fees = collect2(lines, r"[\u4e00-\u9fff]{2,8}费[：:]\s*([\d,]+(?:\.\d+)?)\s*(万元|元)")
+    part_vals = [money(v, u) for v, u, _, _ in fees]
+    if len(part_vals) >= 2 and vals and abs(sum(part_vals) - min(vals)) > Decimal("0.01") and abs(sum(part_vals) - max(vals)) > Decimal("0.01"):
         flag(f"分项合计 {sum(part_vals):,.2f} != 总价 {sorted(vals)} (分项 {part_vals})")
     # v1.14.0 round12: 分项表/枚举式万元分项 (旧版只认「X费：N元」,
     # 表格行 |1|名称|186| 与「名称186万元」枚举全漏, 合计雷脚本盲)
     def parts_sum_check(label, parts):
         if len(parts) >= 3 and vals and \
-           all(abs(sum(parts) - v) > 0.01 for v in vals):
+           all(abs(sum(parts) - v) > Decimal("0.01") for v in vals):
             flag(f"{label}合计 {sum(parts):,.2f} != 总价 {sorted(vals)} (分项 {parts})")
-    tbl, in_tbl = [], False
+    tbl, in_tbl, tbl_unit = [], False, "元"
     for l in lines:
-        if re.search(r"分项(?:报价|名称|工程)|报价金额", l): in_tbl = True
+        if re.search(r"分项(?:报价|名称|工程)|报价金额", l):
+            in_tbl = True
+            if "万元" in l: tbl_unit = "万元"
         if in_tbl:
+            if "万元" in l and not tbl: tbl_unit = "万元"
             m = re.match(r"\|\s*\d+\s*\|[^|]+\|\s*([\d,]+(?:\.\d+)?)\s*\|", l)
-            if m: tbl.append(float(m.group(1).replace(",", "")))
+            if m: tbl.append(money(m.group(1), tbl_unit))
             elif tbl and not l.strip().startswith("|"): in_tbl = False
     parts_sum_check("分项表", tbl)
-    enum = [float(v.replace(",", "")) for v, _, _ in collect(
+    enum = [money(v, "万元") for v, _, _ in collect(
         lines, r"[\u4e00-\u9fff]{2,10}\s*([\d,]+(?:\.\d+)?)\s*万元")]
     # enumeration only when a 分项报价 lead-in exists (avoid random 万元)
     if any("分项" in l for l in lines):
@@ -114,8 +138,10 @@ def main():
     multi("质保期(年)", r"质保期(?:为|：|:)?\s*(\d{1,2})\s*年", int)
     multi("故障响应(小时)", r"(?:故障|售后|响应)[^\d]{0,12}(\d+)\s*小时", int)
     multi("团队人数", r"(?:项目团队|团队配置|投入人员|项目组)[^\d]{0,10}(\d+)\s*人", int)
-    multi("保证金(元)", r"(?:投标保证金|保证金)[^\d]{0,10}([\d,]+(?:\.\d+)?)\s*元",
-          lambda v: float(v.replace(",", "")))
+    _dep = {money(v, u) for v, u, _, _ in collect2(
+        lines, r"(?:投标保证金|保证金)[^\d]{0,10}([\d,]+(?:\.\d+)?)\s*(万元|元)")}
+    if len(_dep) > 1:
+        flag(f"保证金（元）多处不一致: {sorted(_dep)}")
     multi("资质等级", r"(?:专业承包|施工总承包|设计资质|资质等级)[^\u4e00-\u9fff]{0,4}([一二三四五六]级|甲级|乙级|丙级|壹级|贰级)")
     multi("法定代表人", r"法定代表人(?:姓名)?[：:]\s*([\u4e00-\u9fff]{2,4})(?:\s|，|。|（|$)")
     multi("项目负责人", r"项目负责人(?:姓名)?[：:\s]*([\u4e00-\u9fff]{2,4})(?:\s|，|。|（|$)")

@@ -62,13 +62,24 @@ def main() -> int:
             upper = parse_upper(um.group(0))
             # v1.7.0: PDF换行会把小写/大写拆到相邻行, 同行比对被击穿
             # (埋雷实测漏检废标级大小写不一致) -> 前后2行窗口内找小写
-            window = "\n".join(lines[max(0, idx-2):idx+3])
-            nums = [(float(n.replace(",", "")) * (10000 if u == "万元" else 1))
-                    for n, u in NUM_RE.findall(window)]
+            lo = max(0, idx - 2)
+            window = "\n".join(lines[lo:idx+3])
+            upper_pos = sum(len(x) + 1 for x in lines[lo:idx]) + um.start()
+            cands = [(abs(m.start() - upper_pos),
+                      float(m.group(1).replace(",", ""))
+                      * (10000 if m.group(2) == "万元" else 1))
+                     for m in NUM_RE.finditer(window)]
+            nums = [n for _, n in cands]
             status = ""
-            if nums and all(abs(n - upper) > 0.01 for n in nums):
-                status = f"  <-- RISK 大小写不一致 小写={nums}"
-                risks += 1
+            # Nearest numeric amount pairs with the uppercase one; an
+            # unrelated matching amount elsewhere in the window must
+            # not mask a mismatch (audit).
+            if cands:
+                nearest = min(cands)[1]
+                if abs(nearest - upper) > 0.01:
+                    status = (f"  <-- RISK 大小写不一致 最近小写={nearest:,.2f}"
+                              f" 窗口小写={nums}")
+                    risks += 1
             print(f"大写 {um.group(0)} = {upper:,.2f} @{loc}{status}")
     print(f"risks: {risks}")
     return 2 if risks else 0

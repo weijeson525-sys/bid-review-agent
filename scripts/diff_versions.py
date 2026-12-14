@@ -22,7 +22,10 @@ def paragraphs(text: str) -> list[tuple[str, str]]:
             loc = m.group(1)
             line = MARKER.sub("", line)
         s = line.strip()
-        if len(s) >= 10:
+        # Short quote/number lines （报价100万） are exactly what version
+        # diff must not drop (audit recall group).
+        if len(s) >= 10 or (len(s) >= 4 and re.search(
+                r"\d.*(万元|元|天|%|分)|报价|总价", s)):
             out.append((loc, s))
     return out
 
