@@ -49,6 +49,15 @@ def main():
     # 100万元 and 1000000元 are the same total; 100万元 vs --limit
     # 990000 must flag over-limit (audit H8).
     totals = collect2(lines, r"(?:投标总报价|投标总价|总报价|投标报价|总价)[^\d，。；]{0,12}([\d,]+(?:\.\d+)?)\s*(万元|元)")
+    # round13 FP: "投标报价中暂列金额为200,000元" grabbed 暂列金额 as a
+    # second total. Drop matches whose label->amount span names a
+    # component （暂列/暂估/保证金/优惠下浮）, not the total itself.
+    def _is_component(t):
+        v, u, loc, ev = t
+        i = ev.find(v)
+        span = ev[:i] if i >= 0 else ev
+        return bool(re.search(r"暂列|暂估|保证金|下浮|优惠", span))
+    totals = [t for t in totals if not _is_component(t)]
     vals = {money(v, u) for v, u, _, _ in totals}
     if len(vals) > 1: flag(f"总价不唯一（元）: {sorted(vals)} 证据 {totals}")
     if a.limit and vals and max(vals) > Decimal(str(a.limit)):
@@ -108,7 +117,10 @@ def main():
     from collections import defaultdict as _dd
     _groups = _dd(set)
     for v, _, _ in certs:
-        v = v.strip("-"); _groups[(len(v), v[:1].isdigit())].add(v)
+        v = v.strip("-")
+        # round13 FP: 云施/云质/云资 different cert types, same length,
+        # grouped as one conflict. Group by 2-char prefix too.
+        _groups[(len(v), v[:2])].add(v)
     for _k, cvals in _groups.items():
         if len(cvals) > 1: flag(f"证书编号多处不一致: {sorted(cvals)}")
     # v1.8.0 round-2 buried mines: discount-rate uniqueness, validity
@@ -136,7 +148,9 @@ def main():
         return vs
     # round12 FP: 质保届满日期为2029年 was grabbed as 质保期2029年
     multi("质保期(年)", r"质保期(?:为|：|:)?\s*(\d{1,2})\s*年", int)
-    multi("故障响应(小时)", r"(?:故障|售后|响应)[^\d]{0,12}(\d+)\s*小时", int)
+    # round13 FP: "2小时内响应，24小时内到场" grabbed both as 响应
+    multi("故障响应(小时)",
+          r"(?:故障响应|响应时间|响应时限|响应)[^\d到场修复]{0,8}(\d+)\s*小时(?!\s*内到场|\s*到场)", int)
     multi("团队人数", r"(?:项目团队|团队配置|投入人员|项目组)[^\d]{0,10}(\d+)\s*人", int)
     _dep = {money(v, u) for v, u, _, _ in collect2(
         lines, r"(?:投标保证金|保证金)[^\d]{0,10}([\d,]+(?:\.\d+)?)\s*(万元|元)")}

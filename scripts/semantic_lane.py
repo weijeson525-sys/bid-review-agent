@@ -261,7 +261,8 @@ def generic_all():
 REQ_HINT = re.compile(
     r"须|应|不得|禁止|★|▲|资格|限价|截止|评分|分值|有效期|保证金|"
     r"签章|盖章|签字|响应|提供|具备|不少于|不超过|无效|废标|否决|"
-    r"付款|质保|违约|知识产权|保密|合同|分包|联合体|工期|保函|保证金")
+    r"付款|质保|违约|知识产权|保密|合同|分包|联合体|工期|保函|保证金|"
+    r"正本|副本|电子版")
 
 
 _HEADING = re.compile(r"^\d+(?:\.\d+)*\s*[\u4e00-\u9fffA-Za-z]{2,18}$")
@@ -300,6 +301,31 @@ def _rejoin_wrapped(tender):
     return "\n".join(lines)
 
 
+# round13 clean-alarm governance (expanded clean set: 146 alarms/696
+# clauses; enum subitems 52, heading-glued 28, form-unverifiable 21,
+# scoring-method 16, unverifiable-reason 24 of the alarms):
+# - scoring-method clauses （评分构成/评审/分值） are not bidder duties;
+#   the duties behind score points are judged via their own clauses
+#   and generic G12/G13. P2 noted, not alarm.
+# - physical-form clauses （装订/文件密封/正副本内容一致/电子版可读取/
+#   复印件清晰/连续页码/与实际装订一致） cannot be verified from bid
+#   text; visual/manual lane owns them. P2 unless they carry a
+#   countable/checkable duty （份数/签章/盖章 stay alarm-grade:
+#   round12 mines M05 副本份数 / M08 附件计数 must not be downgraded).
+# - pure info-label clauses （项目编号：/采购人：/预算：...) with no
+#   obligation verb are background P2 even if they mention 截止/预算.
+_SCORE_P2 = re.compile(r"综合评分法|评分构成|评分项目|评审：|评审:|分值|"
+                       r"评分办法|评标原则|评标委员会按照|评分：|评分:")
+_FORM_P2 = re.compile(r"装订|文件密封|投标文件[^。；]{0,12}密封|"
+                      r"正本与副本内容|副本内容应|能够正常读取|"
+                      r"清晰、完整的复印件|连续页码|与实际装订|"
+                      r"按照规定顺序编制")
+_INFO_LABEL = re.compile(r"^(项目编号|项目名称|采购人|招标人|项目预算|"
+                         r"预算金额|采购预算|招标方式|采购方式|"
+                         r"投标截止时间|建设地点|资金来源|代理机构)[：:]")
+_SUBSTANTIVE = re.compile(r"违约金|质保金|保函|付款|保密|税率|限价|保证金")
+
+
 def _grade(text):
     # Substantive obligations outrank info words: a clause mentioning
     # 项目名称 AND a qualification/limit/deadline duty is P0, not P2
@@ -307,45 +333,179 @@ def _grade(text):
     # unless they carry a red line.
     if re.search(r"★|▲|废标|无效|否决", text):
         return "P0"
+    if _INFO_LABEL.match(text) and not re.search(
+            r"须|应|不得|禁止|不少于|不超过", text):
+        return "P2"
+    if _SUBSTANTIVE.search(text) and not _P2_HINT.search(text):
+        return "P0"
+    if _SCORE_P2.search(text) and not re.search(
+            r"资格|限价|截止|保证金", text):
+        return "P2"
+    if _FORM_P2.search(text) and not re.search(
+            r"份|盖章|签章|签字|公章", text):
+        return "P2"
     if _P0_HINT.search(text) and not _P2_HINT.search(text):
         return "P0"
-    if _P2_HINT.search(text) or _INFO_HINT.search(text):
+    if _P2_HINT.search(text):
+        return "P2"
+    if _INFO_HINT.search(text) and (
+            len(text) < 50 or not re.search(
+                r"须|应|不得|提供|配置|承担|负责", text)):
         return "P2"
     return "P1"
 
 
+_ENUM = re.compile(r"^(（(\d+)）|\((\d+)\)|①|②|③|④|⑤|⑥|⑦|⑧|⑨|⑩)")
+_INTRO = re.compile(r"(以下|如下|包括|包含|内容为|要求为|条件为|情形之一|"
+                    r"至少包含|须提交|配置以下|提供以下).{0,12}[：:]$|[：:]$")
+_HEADING_LINE = re.compile(r"^\s*#{1,6}\s*.*$|^\s*-{3,}\s*$")
+
+
+def _enum_no(seg):
+    m = _ENUM.match(seg)
+    if not m:
+        return None
+    if m.group(2) or m.group(3):
+        return int(m.group(2) or m.group(3))
+    return "①②③④⑤⑥⑦⑧⑨⑩".index(seg[0]) + 1
+
+
+def _segments(tender):
+    """Requirement segments with markdown headings stripped (round13:
+    28/146 clean alarms were heading-glued clauses like
+    '---#第六章...###6.1投标文件组成...' judged as duties) and info
+    labels split into their own segments."""
+    lines = []
+    for ln in tender.splitlines():
+        if _HEADING_LINE.match(ln):
+            continue
+        t = ln.strip().replace("**", "")
+        t = re.sub(r"^#{1,6}\s*", "", t)
+        if t:
+            # info-label lines are standalone facts; terminate them so
+            # wrapped-line rejoining cannot glue them onto the next
+            # obligation clause
+            if re.match(r"(项目编号|项目名称|采购人|招标人|项目预算|"
+                        r"预算金额|采购预算|招标方式|采购方式|"
+                        r"投标截止时间)[：:]", t) \
+                    and not re.search(r"[。；;]$", t):
+                t += "。"
+            lines.append(t)
+    text = _rejoin_wrapped("\n".join(lines))
+    text = re.sub(r"(?<=[^。；;\n])(项目编号：|项目名称：|采购人：|"
+                  r"项目预算：|招标方式：|投标截止时间：)",
+                  r"\n\1", text)
+    segs = []
+    for part in re.split(r"(?<=[。；;])|\n", text):
+        seg = re.sub(r"\s+", "", part).strip("。；;")
+        if seg:
+            segs.append(seg)
+    return segs
+
+
 def derive_clauses(tender):
-    parts = re.split(r"(?<=[。；;])|\n", _rejoin_wrapped(tender))
+    # round13 T-clause granularity governance: a parent intro
+    # （以下条件：/包括：/至少包含：) absorbs its （n） enumeration /
+    # table rows into ONE clause with the subitem checklist preserved
+    # verbatim (chunked <=6 subitems / <=800 chars, parent prefix
+    # repeated); a bare （n） run of >=3 merges likewise, stopping at
+    # enumeration reset so the next section's (1) never joins. 1./2.
+    # numbered clauses are clause-level duties and never merge.
+    # Judging prompt requires per-subitem checking of merged clauses,
+    # so a missing subitem (round12 M09-M12 type) still alarms once
+    # instead of once per fragment plus once for the parent.
+    segs = _segments(tender)
+    groups, i = [], 0
+    while i < len(segs):
+        seg = segs[i]
+        if _INTRO.search(seg) and i + 1 < len(segs) and (
+                _ENUM.match(segs[i + 1]) or segs[i + 1].startswith("|")):
+            subs, j, last = [], i + 1, 0
+            while j < len(segs) and (_ENUM.match(segs[j])
+                                     or segs[j].startswith("|")):
+                n = _enum_no(segs[j])
+                if n is not None and n <= last:
+                    break
+                if n is not None:
+                    last = n
+                subs.append(segs[j])
+                j += 1
+            chunk = []
+            for sub in subs:
+                if chunk and (len(chunk) >= 6 or sum(
+                        len(x) for x in chunk) + len(sub) > 800):
+                    groups.append(seg + "；" + "；".join(chunk))
+                    chunk = []
+                chunk.append(sub)
+            if chunk:
+                groups.append(seg + "；" + "；".join(chunk))
+            i = j
+            continue
+        if _INTRO.search(seg) and i + 1 < len(segs) \
+                and not _ENUM.match(segs[i + 1]) \
+                and len(segs[i + 1]) < 120 \
+                and re.search(r"须提交|以下|包括|包含", seg):
+            groups.append(seg + "；" + segs[i + 1])
+            i += 2
+            continue
+        if _ENUM.match(seg):
+            grp, j, last = [], i, 0
+            while j < len(segs) and _ENUM.match(segs[j]) \
+                    and len(grp) < 6 \
+                    and sum(len(x) for x in grp) < 700:
+                n = _enum_no(segs[j])
+                if n is not None and grp and n <= last:
+                    break
+                if n is not None:
+                    last = n
+                grp.append(segs[j])
+                j += 1
+            if len(grp) >= 3:
+                groups.append("；".join(grp))
+                i = j
+                continue
+        groups.append(seg)
+        i += 1
     raw, seen = [], set()
-    for p in parts:
-        s = re.sub(r"\s+", "", p).strip("。；;")
-        if s in seen or not REQ_HINT.search(s):
+    for seg in groups:
+        if seg in seen or not REQ_HINT.search(seg):
             continue
-        if len(s) < 10 and not re.search(r"[★▲]", s):
+        if len(seg) < 10 and not re.search(r"[★▲]", seg):
             continue  # short ★/▲ duties (★须提供检测报告) are kept
-        if _HEADING.match(s):  # heading-only line, no requirement
+        if _HEADING.match(seg):  # heading-only line, no requirement
             continue
-        seen.add(s)
-        raw.append(s[:800])
+        seen.add(seg)
+        raw.append(seg[:1400])
     # Near-duplicate dedup (same obligation restated in two articles):
     # char-bigram Jaccard > 0.60 keeps the longer statement only.
+    # Containment >= 0.88 (shorter clause's bigrams almost all inside
+    # the longer, numbers a subset) also merges: same obligation
+    # stated once briefly and once in full must not alarm twice.
     kept = []
-    for s in sorted(raw, key=len, reverse=True):
-        bs = _bigrams(s)
-        s_nums = set(re.findall(r"\d+(?:\.\d+)?", s))
-        # Near-duplicates with different numbers are different duties
-        # （质保60天 vs 90天): never merge those (audit H6).
-        if any(s_nums == set(re.findall(r"\d+(?:\.\d+)?", k))
-               and len(bs & _bigrams(k)) / max(1, len(bs | _bigrams(k))) > 0.60
-               for k in kept):
-            continue
-        kept.append(s)
+    for seg in sorted(raw, key=len, reverse=True):
+        bs = _bigrams(seg)
+        s_nums = set(re.findall(r"\d+(?:\.\d+)?", seg))
+        dup = False
+        for k in kept:
+            k_nums = set(re.findall(r"\d+(?:\.\d+)?", k))
+            bk = _bigrams(k)
+            jac = len(bs & bk) / max(1, len(bs | bk))
+            contain = len(bs & bk) / max(1, min(len(bs), len(bk)))
+            # Near-duplicates with different numbers are different
+            # duties （质保60天 vs 90天): never merge those (audit H6).
+            if s_nums == k_nums and jac > 0.60:
+                dup = True
+                break
+            if contain >= 0.88 and s_nums <= k_nums and len(seg) < len(k):
+                dup = True
+                break
+        if not dup:
+            kept.append(seg)
     kept.sort(key=raw.index)
-    clauses = [{"id": "T%02d" % (i + 1), "text": s, "grade": _grade(s)}
-               for i, s in enumerate(kept)]
+    clauses = [{"id": "T%02d" % (i + 1), "text": seg, "grade": _grade(seg)}
+               for i, seg in enumerate(kept)]
     clauses.sort(key=lambda c: (c["grade"], c["id"]))
     return clauses
-
 
 def norm(s):
     # Preserve '.' between digits and '-' before a digit so 金额10.0元
@@ -370,6 +530,11 @@ SYSTEM = """你是审标语义判定员。逐条判定投标文件对招标条�
 - 标书中混入的元说明/测试注释（如「模拟审计测试」类文字）不是正式标书内容，不得作为证据，也不得据此判定；只判正式内容。但这类残留本身可在编辑残留类条款下判矛盾。
 - 数字逐项核对：指出数字出处与不一致之处；合计/单价乘数量等复算以确定性脚本结果为准，模型不自行心算定稿。
 - 同一事项多处出现时全部对照，任何一处冲突即判矛盾并在 reason 写清各处说法。
+- 合并条款含多个子项（（1）（2）…或表格行）时逐子项核对：任一子项缺失/矛盾判部分响应/矛盾并在 reason 逐项指明缺哪个子项；全部子项均有对应才判响应。不得因父条款概括承诺判响应，也不得因子项表述方式不同判部分响应。
+- 附件目录/材料清单列明某材料且正文声明提供，即视为已提供；不得以「未展示原件/复印件内容、无法核实真伪」判部分响应/未找到证据（真伪与原件核对不在文本判定范围）。只有材料缺项、目录与正文矛盾、主体/日期/编号不一致才判负。
+- 签章/装订/密封/递交等形式事项：标书明确声明已签章/密封/按时递交即判响应；文本无法核实实际物理状态不判部分响应（人工/视觉核）。声明缺失或自相矛盾才判负。
+- 标书用同义表述完整承诺同一义务（数值/期限/对象一致）判响应，不得要求逐字复述招标原文；数值/期限/对象任一不一致判矛盾/部分响应。
+- 部分响应/未找到证据的 reason 若只能写「未明确/不够详细/无法核实」而指不出具体缺哪个子项、数字或材料，改判响应。
 - 只输出 JSON 数组，不要其他文字。每条格式：{"id": "条款id", "verdict": "响应", "evidence": "原文摘录", "reason": "一两句理由，含关键数字"}，verdict 只能取 响应/部分响应/未响应/矛盾/未找到证据 之一。"""
 
 
@@ -407,6 +572,41 @@ def retrieve(clause_text, chunks, topk=3):
     return [c for s, c in scored[:topk] if s > 0] or [scored[0][1]]
 
 
+def parse_json_array(txt):
+    """First decodable JSON array in txt (round13: model may prefix a
+    bracketed label like [判定结果] before the array; greedy bracket match
+    then feeds label+array to json.loads -> Extra data crash, whole
+    lane lost). Scan each '[' with raw_decode, return first list."""
+    dec = json.JSONDecoder()
+    for i, ch in enumerate(txt):
+        if ch != "[":
+            continue
+        try:
+            obj, _ = dec.raw_decode(txt[i:])
+        except ValueError:
+            continue
+        if isinstance(obj, list):
+            return obj
+    raise PoolError("语义判定输出无JSON数组: " + txt[:200])
+
+
+def sanitize_findings(findings):
+    """Drop non-dict findings / coerce text fields (round13: a batch
+    returned bare ints in the array; census f.get crashed after all
+    13 batches, losing the whole lane). Dropped items surface via
+    missing_ids census, never silently pass."""
+    clean, dropped = [], 0
+    for f in findings:
+        if not isinstance(f, dict):
+            dropped += 1
+            continue
+        for k in ("evidence", "reason", "verdict", "id"):
+            if f.get(k) is not None and not isinstance(f.get(k), str):
+                f[k] = str(f[k])
+        clean.append(f)
+    return clean, dropped
+
+
 def judge_batch_chunked(tender, bid, clauses, chunk_chars=3000, topk=3):
     """Judge a batch against retrieved bid excerpts only (long bids).
     Returns (findings, sec, retrieval_map clause_id->[chunk_ids])."""
@@ -433,10 +633,7 @@ def judge_batch_chunked(tender, bid, clauses, chunk_chars=3000, topk=3):
                max_tokens=8000, timeout=900)
     txt = res["content"].strip()
     txt = re.sub(r"^```(?:json)?|```$", "", txt, flags=re.M).strip()
-    m = re.search(r"\[.*\]", txt, re.S)
-    if not m:
-        raise PoolError("语义判定输出无JSON数组: " + txt[:200])
-    return json.loads(m.group(0)), res.get("sec"), rmap
+    return parse_json_array(txt), res.get("sec"), rmap
 
 
 def judge_batch(tender, bid, clauses):
@@ -449,10 +646,7 @@ def judge_batch(tender, bid, clauses):
                max_tokens=8000, timeout=900)
     txt = res["content"].strip()
     txt = re.sub(r"^```(?:json)?|```$", "", txt, flags=re.M).strip()
-    m = re.search(r"\[.*\]", txt, re.S)
-    if not m:
-        raise PoolError("语义判定输出无JSON数组: " + txt[:200])
-    return json.loads(m.group(0)), res.get("sec")
+    return parse_json_array(txt), res.get("sec")
 
 
 def main():
@@ -538,6 +732,37 @@ def main():
         print("POOL_ERROR: %s" % e, file=sys.stderr)
         return 2
 
+    # round13: batches return fewer/non-dict findings (S1 116/146
+    # clauses); census caught it but lane shipped incomplete. One
+    # retry pass over missing clause ids; failure keeps first pass.
+    _clean, _ = sanitize_findings(findings)
+    _got = {f.get("id") for f in _clean}
+    _missing = [c for c in clauses if c["id"] not in _got]
+    if _missing:
+        print("[semantic] retrying %d missing clauses once"
+              % len(_missing), file=sys.stderr)
+        try:
+            for i in range(0, len(_missing), a.batch):
+                batch = _missing[i:i + a.batch]
+                if chunk_chars:
+                    got, sec, rmap = judge_batch_chunked(
+                        tender, bid, batch, chunk_chars=chunk_chars)
+                    rmap_all.update(rmap)
+                else:
+                    got, sec = judge_batch(tender, bid, batch)
+                secs.append(sec)
+                findings.extend(got)
+        except PoolRateLimit as e:
+            print("RATE_LIMIT_STOP: %s" % e, file=sys.stderr)
+            return 3
+        except PoolError as e:
+            print("[semantic] missing-clause retry failed, keeping "
+                  "first pass: %s" % e, file=sys.stderr)
+    findings, dropped = sanitize_findings(findings)
+    if dropped:
+        print("[semantic] dropped %d non-dict findings (degenerate "
+              "batch output); affected clauses show in missing_ids"
+              % dropped, file=sys.stderr)
     bid_norm = norm(bid)
     want = [c["id"] for c in clauses]
     got_ids = [f.get("id") for f in findings]
