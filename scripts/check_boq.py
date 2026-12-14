@@ -3,6 +3,8 @@
 Checks 合价=数量x单价、零/负价、超限价。Usage: check_boq.py BOQ.csv  Exit 2 on issues."""
 import csv, sys
 def main():
+    if len(sys.argv)<2 or sys.argv[1] in ('-h','--help'):
+        print(__doc__); return 0 if len(sys.argv)>1 else 1
     rows=list(csv.DictReader(open(sys.argv[1],encoding='utf-8-sig'))); bad=0; total=0.0
     for r in rows:
         name=r.get('名称','?')

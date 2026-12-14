@@ -34,6 +34,7 @@ def main() -> int:
     deadline = date.fromisoformat(args.deadline) if args.deadline else None
     risks = 0
     loc = "?"
+    prev = []  # 标题常在日期上一行（真实招标实测：投标截止时间标题与日期分行）
     for line in Path(args.file).read_text(encoding="utf-8", errors="replace").splitlines():
         m = MARKER.search(line)
         if m:
@@ -46,12 +47,14 @@ def main() -> int:
                 print(f"RISK 日期不存在 @{loc}: {dm.group(0)} | {line.strip()[:70]}")
                 risks += 1
                 continue
-            kind = next((k for k, words in KINDS if any(w in line for w in words)), "其他")
+            ctx = " ".join(prev[-3:] + [line])
+            kind = next((k for k, words in KINDS if any(w in ctx for w in words)), "其他")
             flag = ""
             if deadline and kind == "有效期至" and dt < deadline:
                 flag = f"  <-- RISK 有效期早于投标截止 {deadline}"
                 risks += 1
             print(f"{dt} [{kind}] @{loc}: {line.strip()[:70]}{flag}")
+        prev.append(line)
     print(f"risks: {risks}")
     return 2 if risks else 0
 
