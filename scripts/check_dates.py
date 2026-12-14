@@ -15,12 +15,14 @@ import sys
 from datetime import date
 from pathlib import Path
 
+# (?<![\w-]) 排除招标编号里的 2026-6-01 这类编号片段被误读成日期
 DATE_RE = re.compile(
-    r"(20\d{2})\s*[年\-/.]\s*(\d{1,2})\s*[月\-/.]\s*(\d{1,2})\s*日?")
+    r"(?<![\w-])(20\d{2})\s*[年\-/.]\s*(\d{1,2})\s*[月\-/.]\s*(\d{1,2})\s*日?")
 MARKER = re.compile(r"\[\[(p\.\d+|¶\d+|L\d+)\]\]")
 KINDS = [
     ("有效期至", ["有效期至", "有效期限", "到期", "届满", "失效"]),
-    ("截止/开标", ["投标截止", "递交截止", "开标", "截止时间", "截止日期"]),
+    ("截止/开标", ["投标截止", "递交截止", "开标", "截止时间", "截止日期",
+                   "澄清", "提问", "答疑", "异议"]),
     ("签发/落款", ["签发", "发证", "落款", "签署日期", "签订日期"]),
     ("保证金", ["保证金"]),
 ]
@@ -34,8 +36,10 @@ def main() -> int:
     deadline = date.fromisoformat(args.deadline) if args.deadline else None
     risks = 0
     loc = "?"
-    prev = []  # 标题常在日期上一行（真实招标实测：投标截止时间标题与日期分行）
-    for line in Path(args.file).read_text(encoding="utf-8", errors="replace").splitlines():
+    # 标题常与日期分行，表格里甚至在日期下一行（真实招标实测：
+    # 澄清截止的「投标人要求澄清」在日期行之后），上下文取前后各数行
+    lines = Path(args.file).read_text(encoding="utf-8", errors="replace").splitlines()
+    for idx, line in enumerate(lines):
         m = MARKER.search(line)
         if m:
             loc = m.group(1)
@@ -47,14 +51,13 @@ def main() -> int:
                 print(f"RISK 日期不存在 @{loc}: {dm.group(0)} | {line.strip()[:70]}")
                 risks += 1
                 continue
-            ctx = " ".join(prev[-3:] + [line])
+            ctx = " ".join(lines[max(0, idx - 3):idx + 3])
             kind = next((k for k, words in KINDS if any(w in ctx for w in words)), "其他")
             flag = ""
             if deadline and kind == "有效期至" and dt < deadline:
                 flag = f"  <-- RISK 有效期早于投标截止 {deadline}"
                 risks += 1
             print(f"{dt} [{kind}] @{loc}: {line.strip()[:70]}{flag}")
-        prev.append(line)
     print(f"risks: {risks}")
     return 2 if risks else 0
 

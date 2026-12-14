@@ -47,8 +47,11 @@ def parse_upper(s: str) -> float:
 
 
 def main() -> int:
-    if len(sys.argv) != 2:
+    if len(sys.argv) != 2 or sys.argv[1] in ("-h", "--help"):
         print(__doc__)
+        return 0 if len(sys.argv) == 2 else 1
+    if not Path(sys.argv[1]).is_file():
+        print(f"文件不存在: {sys.argv[1]}", file=sys.stderr)
         return 1
     risks = 0
     loc = "?"

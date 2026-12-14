@@ -3,6 +3,9 @@
 
 PDF  -> page markers  [[p.1]] ... (via pdftotext -layout, form-feed split)
 DOCX -> paragraph markers [[¶1]] ... (stdlib zip+xml, no dependencies)
+DOC/RTF/ODT (legacy .doc is still common for tender files) -> converted
+     to PDF with LibreOffice headless first, then page markers as PDF;
+     page numbers are the converted pagination, note that in reports
 TXT/MD/CSV -> line markers every 50 lines [[L1]] ...
 
 Usage: extract_doc.py FILE [FILE...] [-o OUTDIR]
@@ -11,8 +14,10 @@ Exit code 2 when a file yields no text (likely scanned images -> needs OCR).
 """
 import argparse
 import re
+import shutil
 import subprocess
 import sys
+import tempfile
 import zipfile
 from pathlib import Path
 from xml.etree import ElementTree as ET
@@ -62,9 +67,29 @@ def extract_text(path: Path) -> str:
     return "\n".join(out)
 
 
+def extract_via_libreoffice(path: Path) -> str:
+    exe = shutil.which("libreoffice") or shutil.which("soffice")
+    if not exe:
+        raise RuntimeError("legacy .doc/.rtf/.odt needs LibreOffice "
+                           "(libreoffice/soffice not found)")
+    with tempfile.TemporaryDirectory() as td:
+        proc = subprocess.run(
+            [exe, "--headless", "--convert-to", "pdf",
+             "--outdir", td, str(path)],
+            capture_output=True, text=True, timeout=300)
+        pdf = Path(td) / (path.stem + ".pdf")
+        if proc.returncode != 0 or not pdf.exists():
+            raise RuntimeError(
+                f"libreoffice convert failed: {proc.stderr.strip()[:200]}")
+        return extract_pdf(pdf)
+
+
 EXTRACTORS = {
     ".pdf": extract_pdf,
     ".docx": extract_docx,
+    ".doc": extract_via_libreoffice,
+    ".rtf": extract_via_libreoffice,
+    ".odt": extract_via_libreoffice,
     ".txt": extract_text,
     ".md": extract_text,
     ".csv": extract_text,

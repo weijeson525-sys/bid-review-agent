@@ -4,7 +4,7 @@
 对标市面「标书审核专家」类智能体，但结论强制双向举证到页码。
 
 - `SKILL.md` — 工作流程与铁律（红线先行、逐项对照、不编造、估分给区间）
-- `scripts/extract_doc.py` — PDF/DOCX/TXT 文本抽取，保留页码/段落标记，
+- `scripts/extract_doc.py` — PDF/DOCX/TXT 及老格式 .doc/.rtf/.odt（LibreOffice 转 PDF）文本抽取，保留页码/段落标记，
   扫描件抽不出文本时明确报错（退出码 2），不假装读过
 - `templates/` — 评分对照表 CSV、审标报告、投标任务清单
 
