@@ -1,2 +1,13 @@
-# bid-review-agent
-投标审标智能体 skill: tender breakdown + bid review against scoring criteria, evidence cited to page
+# 投标审标智能体 (bid-review-agent)
+
+一个 Muse skill：对照招标文件做投标拆解与标书审核，
+对标市面「标书审核专家」类智能体，但结论强制双向举证到页码。
+
+- `SKILL.md` — 工作流程与铁律（红线先行、逐项对照、不编造、估分给区间）
+- `scripts/extract_doc.py` — PDF/DOCX/TXT 文本抽取，保留页码/段落标记，
+  扫描件抽不出文本时明确报错（退出码 2），不假装读过
+- `templates/` — 评分对照表 CSV、审标报告、投标任务清单
+
+用法：把招标文件和标书交给 Muse，说「审一下这份标书」或「按这个招标文件拆投标任务」。
+
+标书文件只在本地处理，不进仓库、不上传第三方。

@@ -1,0 +1,5 @@
+name: bid_review_agent
+title: 投标审标智能体
+description: 对照招标文件做投标拆解与标书审核：评分办法逐项对照、资格与废标红线检查、一致性复核，结论双向举证到页码。Use when the user provides tender/bid documents or asks for 标书审核、投标、审标、得分点检查。
+category: Work and knowledge
+include_in_prompt: true
