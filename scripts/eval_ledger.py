@@ -86,12 +86,21 @@ def sample_keys(sample):
     keys = {}
     if sample.get("id"):
         keys["id"] = str(sample["id"])
-    sha = sample.get("sha") or sample.get("file_sha")
-    if sha:
-        keys["sha"] = str(sha).lower()
-    text = sample.get("quote") or sample.get("text")
-    if text:
-        keys["quote_hash"] = _hash(normalize_text(text))
+    # round22 R22-10: aliases both register identity under the
+    # SAME kind (alt slot when both present and different) -- a
+    # high-priority field must not mask a duplicate in its alias
+    _shas = [str(sample[k]).lower() for k in ("sha", "file_sha")
+             if sample.get(k)]
+    if _shas:
+        keys["sha"] = _shas[0]
+        if len(set(_shas)) > 1:
+            keys["sha_alt"] = _shas[1]
+    _texts = [_hash(normalize_text(sample[k]))
+              for k in ("quote", "text") if sample.get(k)]
+    if _texts:
+        keys["quote_hash"] = _texts[0]
+        if len(set(_texts)) > 1:
+            keys["quote_hash_alt"] = _texts[1]
     if sample.get("project"):
         keys["project_subtype"] = (
             normalize_text(sample["project"]) + "|"
@@ -121,7 +130,7 @@ def overlap_report(new_samples, prior_samples,
     exact, near, unkeyed = [], [], []
     for s in new_samples:
         keys = sample_keys(s)
-        if set(keys) <= {"id"}:
+        if not ({"sha", "quote_hash"} & set(keys)):
             unkeyed.append(s.get("id"))
         hit_via = {}
         for kind, val in keys.items():
@@ -165,6 +174,7 @@ def dual_ledger(entries):
     """
     tuning_keys = {}       # (kind,val) -> 首个 tuning 样本 id
     burned_keys = {}
+    consumed_keys = {}     # round22: 已消费复验身份，防自重复刷新鲜率
     violations, suspects = [], []
     books = {"tuning": [], "verification": []}
     prior_tuning_samples = []
@@ -177,29 +187,61 @@ def dual_ledger(entries):
                                          "须为 tuning/verification"})
             continue
         keys = sample_keys(e)
+        # round22 R22-08/09: identity + scoring integrity gates.
+        # Unkeyed verification (id only) cannot prove freshness;
+        # non-bool hit silently shrinks the denominator.
+        if purpose == "verification" and not (
+                {"sha", "quote_hash"} & set(keys)):
+            violations.append({"id": e.get("id"), "kind": "unkeyed",
+                               "detail": "复验样本无内容/来源身份键，"
+                                         "不得计入新鲜复验账"})
+            continue
+        if "hit" in e and type(e.get("hit")) is not bool:
+            violations.append({"id": e.get("id"), "kind": "bad_hit_type",
+                               "detail": "hit须为JSON bool，非布尔不得"
+                                         "静默排出分母"})
+            continue
         if purpose == "verification":
             clash = []
             for kind, val in keys.items():
-                if (kind, val) in tuning_keys:
-                    clash.append({"via": kind,
-                                  "tuning_id": tuning_keys[(kind, val)]})
-                if (kind, val) in burned_keys:
-                    clash.append({"via": kind + ":burned",
-                                  "tuning_id": burned_keys[(kind, val)]})
+                _base = kind.replace("_alt", "")
+                for _k in {kind, _base}:
+                    if (_k, val) in tuning_keys:
+                        clash.append({"via": kind,
+                                      "tuning_id": tuning_keys[(_k, val)]})
+                    if (_k, val) in burned_keys:
+                        clash.append({"via": kind + ":burned",
+                                      "tuning_id": burned_keys[(_k, val)]})
+                    if (_k, val) in consumed_keys:
+                        clash.append({"via": kind + ":consumed",
+                                      "tuning_id": consumed_keys[(_k, val)]})
             if clash:
                 violations.append({
                     "id": e.get("id"), "kind": "in_sample_as_fresh",
                     "detail": "样本已进调优账/burned, 不得声称新鲜复验",
                     "clash": clash})
                 books["tuning"].append(e)   # 降级入调优账, 不丢弃
+                # round22 R22-12: downgraded entry still propagates
+                # its identity/burned state into the indexes
+                prior_tuning_samples.append(e)
+                for kind, val in keys.items():
+                    tuning_keys.setdefault((kind, val), e.get("id"))
+                    if e.get("burned"):
+                        burned_keys[(kind, val)] = e.get("id")
                 continue
             rep = overlap_report([e], prior_tuning_samples)
             if rep["near_suspects"]:
+                # round22 R22-13: suspect waits in pending, never
+                # counted in the fresh-verification rate pre-review
                 suspects.append({"id": e.get("id"),
                                  "near": rep["near_suspects"]})
-            books["verification"].append(e)
-            if e.get("burned"):
                 for kind, val in keys.items():
+                    consumed_keys.setdefault((kind, val), e.get("id"))
+                continue
+            books["verification"].append(e)
+            for kind, val in keys.items():
+                consumed_keys.setdefault((kind, val), e.get("id"))
+                if e.get("burned"):
                     burned_keys[(kind, val)] = e.get("id")
         else:
             books["tuning"].append(e)

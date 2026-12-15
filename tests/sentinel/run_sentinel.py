@@ -40,7 +40,7 @@ CASES = [
     # round15 借鉴 W02 F176 closing等长守卫 / D8 cluster bootstrap
     ("degenerate_probe.py", "closing-frozen.txt", 2),  # 首末计数等长不等必报
     ("degenerate_probe.py", "closing-good.txt", 0),    # 首末计数一致不报
-    ("paired_eval.py", "paired-cluster.json", 0),      # 按文件cluster CI不崩
+    ("paired_eval.py", "paired-cluster.json", 2),      # cluster CI + 有害14.3%超5%线exit2门禁(round22)
     # round15 B路 右列分值评分表车道
     ("score_matrix.py", "scorecol-good.txt", 0),       # 右列0-X分值定稿
     # round16 日期链证书覆盖/届满变体

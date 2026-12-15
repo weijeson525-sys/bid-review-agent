@@ -1947,8 +1947,20 @@ def _demote_reason(f, clause_text=""):
         return None
     # defect words describing the clause itself （文件不一致时的处理原则/
     # 未提供有效证明材料时不予认可） are not bid defects
-    scrubbed = re.sub(r"(?:规定|明确|属于|涉及)[^。；]{0,24}?(?:时|情形|原则|规则)",
-                      "", reason)
+    # round22 Astra R22-07: the clause-wording scrub must not delete
+    # a factual defect statement ("明确保证金未提交时，本项不适用")
+    # and then demote on the NA conclusion.  Only generic rule
+    # restatements （不一致/冲突处理原则 type) may be scrubbed; a
+    # scrubbed span carrying a concrete factual defect keeps alarm.
+    _scrub_re = re.compile(
+        r"(?:规定|明确|属于|涉及)[^。；]{0,24}?(?:时|情形|原则|规则)")
+    _factual = re.compile(
+        r"未提交|未缴纳|未盖章|未签字|未提供|过期|失效|伪造|虚假|"
+        r"缺失|不足|错误|有误|逾期|遗漏|漏报|不满足|未满足")
+    if any(_factual.search(m.group(0))
+           for m in _scrub_re.finditer(reason)):
+        return None
+    scrubbed = _scrub_re.sub("", reason)
     scrubbed = _NEGATED_DEFECT.sub("", scrubbed)
     if verdict == "响应" or _DEFECT_STRONG.search(scrubbed):
         return None
@@ -1994,6 +2006,22 @@ def consolidate_alarms(findings, clauses):
     clause_of = {c["id"]: c for c in clauses}
     alarms, demoted = [], []
     for f in findings:
+        # round22 Astra R22-01: field-conflict findings must not exit
+        # silently.  P0/P1 响应 whose reason states a concrete defect,
+        # and P2 矛盾/未响应， go to an explicit conflict bucket for
+        # human adjudication instead of vanishing from both queues.
+        if f.get("verdict") == "响应" and f.get("grade") in ("P0", "P1") \
+                and _DEFECT_STRONG.search(
+                    _NEGATED_DEFECT.sub("", f.get("reason") or "")):
+            demoted.append({**f, "demote_bucket": "grade_verdict_conflict",
+                            "clause_text": clause_of.get(
+                                f.get("id"), {}).get("text", "")})
+            continue
+        if f.get("grade") == "P2" and f.get("verdict") in ("矛盾", "未响应"):
+            demoted.append({**f, "demote_bucket": "grade_verdict_conflict",
+                            "clause_text": clause_of.get(
+                                f.get("id"), {}).get("text", "")})
+            continue
         if f.get("grade") == "P2" or f.get("verdict") == "响应":
             continue
         bucket = _demote_reason(
@@ -2004,6 +2032,7 @@ def consolidate_alarms(findings, clauses):
                                 f.get("id"), {}).get("text", "")})
         else:
             alarms.append(f)
+    alarms.sort(key=lambda f: str(f.get("id", "")))
     n = len(alarms)
     parent = list(range(n))
 
@@ -2023,8 +2052,15 @@ def consolidate_alarms(findings, clauses):
                 if len(_norm_txt(x)) > 6}
 
     def sig_nums(txt):
-        return {x for x in re.findall(r"\d+(?:\.\d+)?", txt or "")
-                if float(x) >= 10 and not re.fullmatch(r"20\d{2}", x)}
+        # round22 F03/R22-06: bind number to its unit -- 10天/10万元/
+        # 10% are different facts and must not create a merge edge.
+        out = set()
+        for num, unit in re.findall(
+                r"(\d+(?:\.\d+)?)\s*(万元|元|%|％|天|日|个月|年|人|名|"
+                r"台|套|份|次|平方米|米|分)?", txt or ""):
+            if float(num) >= 10 and not re.fullmatch(r"20\d{2}", num):
+                out.add(num + (unit or "").replace("％", "%"))
+        return out
 
     meta = []
     for f in alarms:
@@ -2047,17 +2083,31 @@ def consolidate_alarms(findings, clauses):
             csim = _jac(a["clause_g"], b["clause_g"])
             shared_ev = bool(a["ev"] & b["ev"])
             shared_nums = a["nums"] & b["nums"]
+            # round22 F03: no single channel merges alone.  Clause
+            # similarity alone (same clause, different defects) and
+            # template-reason similarity alone (same wording, different
+            # obligations) are candidate signals, not root cause:
+            # every edge needs topical corroboration from a second
+            # channel (shared evidence / clause overlap / unit-bound
+            # shared number).
             score = None
             if shared_ev and rsim >= 0.18:
                 score = 0.5 + rsim
-            elif rsim >= 0.42 or csim >= 0.50:
+            elif rsim >= 0.42 and (csim >= 0.50 or shared_nums):
+                score = max(rsim, csim)
+            elif csim >= 0.50 and rsim >= 0.18:
                 score = max(rsim, csim)
             elif shared_nums and rsim >= 0.28:
                 score = rsim
             if score is not None:
                 edges.append((score, i, j))
     sizes = [1] * n
-    for _score, i, j in sorted(edges, reverse=True):
+    # round22 F05: deterministic partition -- tie-break edges by
+    # stable finding id, never by input position, so permuting the
+    # input cannot change which member falls out of a capped group.
+    _id = lambda k: str(alarms[k].get("id", ""))
+    for _score, i, j in sorted(
+            edges, key=lambda e: (-e[0], _id(e[1]), _id(e[2]))):
         ri, rj = find(i), find(j)
         if ri != rj and sizes[ri] + sizes[rj] <= 12:
             parent[ri] = rj
@@ -2073,7 +2123,8 @@ def consolidate_alarms(findings, clauses):
         members = sorted(members, key=lambda f: (
             0 if f.get("grade") == "P0" else 1,
             sev.get(f.get("verdict"), 9),
-            -len(f.get("reason") or "")))
+            -len(f.get("reason") or ""),
+            str(f.get("id", ""))))
         rep = members[0]
         evid = []
         for m in members:
@@ -2423,14 +2474,20 @@ def main():
                "alarms_manual_check": sum(
                    1 for d in demoted_alarms
                    if d["demote_bucket"] == "manual_visual_check"),
-               # burden = groups to read + 1 manual checklist item
-               "alarm_burden": len(alarm_groups) + (
-                   1 if any(d["demote_bucket"] == "manual_visual_check"
-                            for d in demoted_alarms) else 0),
+               # burden = groups to read + each manual-visual /
+               # conflict item individually (round22 F07: 100 visual
+               # pages are 100 checks, not 1 checklist item -- the
+               # old +1 made burden gameable by queue transfer)
+               "alarm_burden": len(alarm_groups) + sum(
+                   1 for d in demoted_alarms
+                   if d["demote_bucket"] in ("manual_visual_check",
+                                             "grade_verdict_conflict")),
                "alarm_burden_reduction": (
-                   round(1 - (len(alarm_groups) + (
-                       1 if any(d["demote_bucket"] == "manual_visual_check"
-                                for d in demoted_alarms) else 0)) / bad, 4)
+                   round(1 - (len(alarm_groups) + sum(
+                       1 for d in demoted_alarms
+                       if d["demote_bucket"] in (
+                           "manual_visual_check",
+                           "grade_verdict_conflict"))) / bad, 4)
                    if bad else 0),
                "generic_pruning": pruning,
                "pool_secs": secs, "chunk_chars": chunk_chars,

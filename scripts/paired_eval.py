@@ -1,46 +1,49 @@
 #!/usr/bin/env python3
-"""formal 配对增益口径 (v1.13.0, 借鉴 W02 增强器 D8 formal):
-paired bare-vs-enhanced evaluation on the same planted-error set.
-Reports per-arm hit rate, paired gain (pp), unique hits, harmful
-flips (bare hit -> enhanced miss, always listed separately, never
-netted away), and a bootstrap 95% CI (seed fixed). When mines carry
-a "file"/"cluster" field, CI uses cluster bootstrap resampling whole
-files (round15, W02 D8 formal F167-F178 口径: 同文件雷相关, 按条
-bootstrap 低估区间宽度); otherwise item bootstrap as before.
-
-Round19 (借鉴 W02 不一致对/McNemar/同错率): also reports the
-discordant pairs (不一致对: bare-only vs enhanced-only, ids listed),
-McNemar exact two-sided p on the discordant split (binomial,
-preferred at small discordant counts) plus the continuity-corrected
-chi-square, and same-error accounting: both_miss (同错) count and
-rate over n, error-set Jaccard overlap, both_hit (同对) and raw
-agreement. Gain pp alone hides whether the two arms fail on the
-same mines (同错率高 = 增益无新信息) or on different ones.
-Round21 (借鉴 W02 F191 有害翻转警示线+分亚型披露）: harmful-flip
-rate (harmful/n) is reported against a pre-registered alert line
-(input "harmful_alert_rate", default 0.05 as in F191); exceeding it
-prints 警示 and the run must not be reported as a clean gain even
-when the merged gain is significant. Mines carrying "group"/
-"subtype" also get a per-group paired breakdown, so a reversed
-subgroup (F191 A4 -5.0pp inside merged +39.2pp) cannot hide inside
-the merged number. Groups are disclosure only, never re-weighted.
+"""formal 配对增益口径 (round22 评测口径P0落地, 兼容旧文本输出):
+四格表 a/b/c/d 强制报; 微平均+文件宏平均并报; 双有害率
+H_N=b/N 与 H_B=b/(a+b) 及单侧95%上界 (安全看上界, 点估计<=线
+但上界>线=安全性未证明); 有簇时整簇置换p为推断口径, 雷级
+McNemar 仅描述性; 缺簇标识不自动单例化——标 descriptive-only
+且不给确认性p; 单簇不回退 item bootstrap (CI 不可估计)。
+输入校验: 重复ID/未知ID/阈值越界/bool类型错误退出2。
+有害率观测超预注册警示线退出2 (机器可读 status=fail 行;
+round22 D路先落地口径, 正式门 eval_gate 超线退出3)。
+亚型: group 与 subtype 同时披露, 无标签归未知型, 合计须等于N。
+正式宣称 (增益下界/非劣/成本比/多重比较) 走 eval_gate.py。
 Input JSON: {"mines":[{"id":"M1","file":"A","bare":true,
-"enhanced":false},...]}
-or two hit-id lists: {"all":[...],"bare":[...],"enhanced":[...]}
-Usage: paired_eval.py RESULT.json ; exit 0.
+"enhanced":false,"group":"g","subtype":"s"},...]}
+or {"all":[...],"bare":[...],"enhanced":[...],
+    "clusters":{"M1":"A"}}; harmful_alert_rate 默认0.05,
+harmful_alert_rate_b 为 H_B 线 (默认同值)。
+Usage: paired_eval.py RESULT.json; exit 0/2(输入错误或有害超线)。
 """
 import json
 import math
 import random
 import sys
 
+try:
+    from eval_gate import binomial_upper, cluster_permutation
+except ImportError:  # 同目录外调用时退化为本地实现
+    def binomial_upper(k, n, alpha=0.05):
+        if n == 0:
+            return None
+        if k >= n:
+            return 1.0
+        lo, hi = k / n, 1.0
+        for _ in range(80):
+            mid = (lo + hi) / 2
+            cdf = sum(math.comb(n, i) * mid ** i * (1 - mid) ** (n - i)
+                      for i in range(k + 1))
+            if cdf > alpha:
+                lo = mid
+            else:
+                hi = mid
+        return (lo + hi) / 2
+    cluster_permutation = None
+
 
 def mcnemar_exact(bare_only, enhanced_only):
-    """McNemar exact two-sided p for discordant pair counts.
-
-    Under H0 (no paired difference) the discordant split is
-    Bin(b+c, 0.5); p = 2 * P(X <= min(b, c)), capped at 1.
-    No discordant pairs -> p = 1.0 (no evidence either way)."""
     m = bare_only + enhanced_only
     if m == 0:
         return 1.0
@@ -50,141 +53,168 @@ def mcnemar_exact(bare_only, enhanced_only):
 
 
 def paired_stats(rows):
-    """Discordant-pair / McNemar / same-error stats for paired rows.
-
-    rows: iterable of (id, bare_hit, enhanced_hit, cluster|None).
-    Definitions (all rates over n unless named otherwise):
-      discordant = bare_only + enhanced_only (不一致对)
-      same_error_rate = both_miss / n (同错率: 两路同漏占比)
-      error_overlap_jaccard = both_miss / |bare_miss ∪ enhanced_miss|
-        (1.0 = error sets identical; None when neither arm misses)
-      agreement_rate = (both_hit + both_miss) / n
-    """
+    """rows: (id, bare, enhanced, cluster|None). 四格表+双有害率。"""
     rows = list(rows)
     n = len(rows)
     bare_only = [r[0] for r in rows if r[1] and not r[2]]
     enhanced_only = [r[0] for r in rows if r[2] and not r[1]]
     both_hit = [r[0] for r in rows if r[1] and r[2]]
     both_miss = [r[0] for r in rows if not r[1] and not r[2]]
-    b, c = len(bare_only), len(enhanced_only)
+    a, b, c, d = len(both_hit), len(bare_only), len(enhanced_only), len(both_miss)
     m = b + c
-    # Continuity-corrected McNemar chi-square (df=1); exact p above
-    # is the headline at small m, chi2 kept for comparability.
-    chi2 = ((abs(b - c) - 1) ** 2 / m) if m else 0.0
-    err_union = len(both_miss) + b + c
+    chi2 = (max(abs(b - c) - 1, 0) ** 2 / m) if m else 0.0  # b=c 时为0
+    err_union = d + b + c
     return {
-        "n": n,
+        "n": n, "a": a, "b": b, "c": c, "d": d,
         "bare_only_ids": bare_only, "enhanced_only_ids": enhanced_only,
         "both_hit_ids": both_hit, "both_miss_ids": both_miss,
         "discordant_pairs": m,
         "discordant_rate": m / n if n else 0.0,
         "mcnemar_exact_p": mcnemar_exact(b, c),
         "mcnemar_chi2_cc": chi2,
-        "same_error_count": len(both_miss),
-        "same_error_rate": len(both_miss) / n if n else 0.0,
-        "error_overlap_jaccard":
-            (len(both_miss) / err_union) if err_union else None,
-        "both_hit_count": len(both_hit),
-        "agreement_rate": (len(both_hit) + len(both_miss)) / n if n else 0.0,
+        "same_error_count": d,
+        "same_error_rate": d / n if n else 0.0,
+        "error_overlap_jaccard": (d / err_union) if err_union else None,
+        "both_hit_count": a,
+        "agreement_rate": (a + d) / n if n else 0.0,
+        "harmful_H_N": b / n if n else None,
+        "harmful_H_B": b / (a + b) if (a + b) else None,
+        "harmful_H_N_upper95": binomial_upper(b, n) if n else None,
+        "harmful_H_B_upper95": binomial_upper(b, a + b) if (a + b) else None,
     }
+
+
+def _validate_ids(ids, name):
+    if len(ids) != len(set(ids)):
+        raise ValueError(f"{name} 含重复ID")
+    if not all(isinstance(i, str) and i for i in ids):
+        raise ValueError(f"{name} ID 须为非空字符串")
 
 
 def main() -> int:
     if len(sys.argv) < 2:
         print(__doc__)
         return 2
-    with open(sys.argv[1], encoding="utf-8") as f:
-        d = json.load(f)
-    if "mines" in d:
-        rows = []
-        for m in d["mines"]:
-            if type(m.get("bare")) is not bool or \
-                    type(m.get("enhanced")) is not bool:
-                print(f"paired_eval 字段类型错误 {m.get('id')}: "
-                      "bare/enhanced 须为 JSON bool（字符串'false'会被"
-                      "bool()误判为命中）", file=sys.stderr)
-                return 2
-            rows.append((m["id"], m["bare"], m["enhanced"],
-                         m.get("file") or m.get("cluster")))
-    else:
-        bare, enh = set(d.get("bare", [])), set(d.get("enhanced", []))
-        rows = [(i, i in bare, i in enh, None) for i in d["all"]]
+    try:
+        with open(sys.argv[1], encoding="utf-8") as f:
+            d = json.load(f)
+        alert = d.get("harmful_alert_rate", 0.05)
+        alert_b = d.get("harmful_alert_rate_b", alert)
+        for v, nm in ((alert, "harmful_alert_rate"),
+                      (alert_b, "harmful_alert_rate_b")):
+            if type(v) not in (int, float) or not 0 <= v <= 1:
+                raise ValueError(f"{nm} 须为[0,1]数值")
+        if "mines" in d:
+            _validate_ids([m.get("id") for m in d["mines"]], "mines")
+            rows = []
+            for m in d["mines"]:
+                if type(m.get("bare")) is not bool or \
+                        type(m.get("enhanced")) is not bool:
+                    raise ValueError(
+                        f"字段类型错误 {m.get('id')}: bare/enhanced 须为 bool")
+                rows.append((m["id"], m["bare"], m["enhanced"],
+                             m.get("file") or m.get("cluster")))
+        else:
+            all_ids = list(d.get("all", []))
+            _validate_ids(all_ids, "all")
+            bare, enh = set(d.get("bare", [])), set(d.get("enhanced", []))
+            unknown = (bare | enh) - set(all_ids)
+            if unknown:
+                raise ValueError(f"未知ID(不在all中): {sorted(unknown)}")
+            clusters = d.get("clusters", {})
+            rows = [(i, i in bare, i in enh, clusters.get(i))
+                    for i in all_ids]
+    except (ValueError, TypeError, KeyError, OSError) as exc:
+        print(f"paired_eval 输入错误: {exc}", file=sys.stderr)
+        return 2
     n = len(rows)
     if not n:
         print("paired_eval n=0 无样本")
         return 2
-    b = sum(r[1] for r in rows)
-    e = sum(r[2] for r in rows)
-    unique = [r[0] for r in rows if r[2] and not r[1]]
-    harmful = [r[0] for r in rows if r[1] and not r[2]]
-    rng = random.Random(151)
+    st = paired_stats(rows)
+    a, b, c, dd = st["a"], st["b"], st["c"], st["d"]
+    bare_hits, enh_hits = a + b, a + c
+    missing_cluster = [r[0] for r in rows if r[3] is None]
     clusters = {}
     for r in rows:
         if r[3] is not None:
             clusters.setdefault(r[3], []).append(r)
-    gains = []
-    if len(clusters) >= 2:
-        # Cluster bootstrap: resample whole files; mines without a
-        # file field form singleton clusters so nothing is dropped.
-        groups = list(clusters.values()) + \
-            [[r] for r in rows if r[3] is None]
-        k = len(groups)
-        for _ in range(10000):
-            sample = [r for _ in range(k)
-                      for r in groups[rng.randrange(k)]]
-            gains.append((sum(r[2] for r in sample)
-                          - sum(r[1] for r in sample))
-                         / len(sample) * 100)
-        ci_kind = f"cluster-bootstrap files={len(clusters)}"
+    rng = random.Random(151)
+    if missing_cluster:
+        ci_txt = "CI_DEGENERATE CI不可估计(缺簇标识,descriptive-only)"
+        macro_txt = "macro=n/a(缺簇)"
+    elif len(clusters) < 2:
+        ci_txt = "CI_DEGENERATE CI不可估计(单簇,不回退item-bootstrap)"
+        macro_txt = "macro=n/a(单簇)"
     else:
+        groups = list(clusters.values())
+        gains = []
         for _ in range(10000):
-            sample = [rows[rng.randrange(n)] for _ in range(n)]
+            sample = [r for _ in groups
+                      for r in groups[rng.randrange(len(groups))]]
             gains.append((sum(r[2] for r in sample)
-                          - sum(r[1] for r in sample)) / n * 100)
-        ci_kind = "item-bootstrap"
-    gains.sort()
-    print(f"paired n={n} bare={b}/{n} ({b/n:.1%}) "
-          f"enhanced={e}/{n} ({e/n:.1%}) gain={(e-b)/n*100:+.1f}pp "
-          f"CI95[{gains[250]:+.1f},{gains[9750]:+.1f}] ({ci_kind})")
-    print(f"unique_hits={unique} harmful_flips={harmful}")
-    st = paired_stats(rows)
-    jac = st["error_overlap_jaccard"]
+                          - sum(r[1] for r in sample)) / len(sample) * 100)
+        gains.sort()
+        ci_txt = (f"CI95[{gains[250]:+.1f},{gains[9750]:+.1f}] "
+                  f"(cluster-bootstrap files={len(clusters)},描述性)")
+        macro = sum((sum(r[2] for r in g) - sum(r[1] for r in g)) / len(g)
+                    for g in groups) / len(groups) * 100
+        max_w = max(len(g) for g in groups) / n
+        macro_txt = (f"macro_gain={macro:+.1f}pp files={len(clusters)} "
+                     f"max_file_weight={max_w:.1%}")
+    print(f"paired n={n} bare={bare_hits}/{n} ({bare_hits/n:.1%}) "
+          f"enhanced={enh_hits}/{n} ({enh_hits/n:.1%}) "
+          f"gain={(c-b)/n*100:+.1f}pp {ci_txt}")
+    print(f"four_cell a={a} b={b} c={c} d={dd} {macro_txt}")
+    print(f"unique_hits={st['enhanced_only_ids']} "
+          f"harmful_flips={st['bare_only_ids']}")
     print(f"discordant_pairs={st['discordant_pairs']}/{n} "
-          f"({st['discordant_rate']:.1%}) "
-          f"bare_only={len(st['bare_only_ids'])} "
-          f"enhanced_only={len(st['enhanced_only_ids'])} "
-          f"mcnemar_exact_p={st['mcnemar_exact_p']:.4g} "
+          f"({st['discordant_rate']:.1%}) bare_only={b} enhanced_only={c} "
+          f"mcnemar_exact_p={st['mcnemar_exact_p']:.4g}(描述性) "
           f"mcnemar_chi2_cc={st['mcnemar_chi2_cc']:.3f}")
-    print(f"same_error both_miss={st['same_error_count']}/{n} "
+    if not missing_cluster and len(clusters) >= 2 and cluster_permutation:
+        perm = cluster_permutation(
+            [{"id": r[0], "bare": r[1], "enhanced": r[2],
+              "cluster": r[3], "weight": 1.0} for r in rows])
+        print(f"cluster_permutation_p={perm['p']} clusters={perm['clusters']}"
+              f" method={perm['method']}")
+    jac = st["error_overlap_jaccard"]
+    print(f"same_error both_miss={dd}/{n} "
           f"same_error_rate={st['same_error_rate']:.1%} "
           f"error_overlap_jaccard="
           f"{'n/a(两路无漏)' if jac is None else format(jac, '.3f')} "
-          f"both_hit={st['both_hit_count']}/{n} "
-          f"agreement={st['agreement_rate']:.1%}")
+          f"both_hit={a}/{n} agreement={st['agreement_rate']:.1%}")
     print(f"both_miss_ids={st['both_miss_ids']}")
-    # round21 F191 harmful-flip alert line + subgroup disclosure
-    alert = d.get("harmful_alert_rate", 0.05)
-    hrate = len(harmful) / n
-    print(f"harmful_flip_rate={len(harmful)}/{n} ({hrate:.1%}) "
-          f"alert_line={alert:.1%}"
-          + (" 警示:有害翻转率超预注册警示线,不得报干净增益"
-             if hrate > alert else ""))
+    h_n, h_b = st["harmful_H_N"], st["harmful_H_B"]
+    up_n, up_b = st["harmful_H_N_upper95"], st["harmful_H_B_upper95"]
+    over = h_n > alert or (h_b is not None and h_b > alert_b)
+    unproven = (not over) and (up_n > alert or
+                               (up_b is not None and up_b > alert_b))
+    print(f"harmful_flip_rate={b}/{n} ({h_n:.1%}) alert_line={alert:.1%}"
+          + (" 警示:有害翻转率超预注册警示线,不得报干净增益" if over else ""))
+    print(f"harmful_H_N={h_n:.1%} upper95={up_n:.1%} "
+          f"harmful_H_B={'n/a' if h_b is None else format(h_b, '.1%')} "
+          f"upper95={'n/a' if up_b is None else format(up_b, '.1%')} "
+          f"alert_line_b={alert_b:.1%}"
+          + (" 安全性未证明(上界超线)" if unproven else ""))
+    print(f"status={'fail' if over else 'insufficient_evidence' if unproven else 'pass'}")
     if "mines" in d:
-        groups = {}
-        for m in d["mines"]:
-            g = m.get("group") or m.get("subtype")
-            if g:
-                groups.setdefault(g, []).append(m)
-        for g in sorted(groups):
-            gm = groups[g]
-            gb = sum(m["bare"] for m in gm)
-            ge = sum(m["enhanced"] for m in gm)
-            gh = [m["id"] for m in gm if m["bare"] and not m["enhanced"]]
-            print(f"group {g}: n={len(gm)} bare={gb}/{len(gm)} "
-                  f"enhanced={ge}/{len(gm)} "
-                  f"gain={(ge-gb)/len(gm)*100:+.1f}pp "
-                  f"harmful={gh} ({len(gh)/len(gm):.1%})")
-    return 0
+        for dim in ("group", "subtype"):
+            groups = {}
+            for m in d["mines"]:
+                groups.setdefault(m.get(dim) or "未知型", []).append(m)
+            if set(groups) == {"未知型"} and dim == "subtype":
+                continue
+            for g in sorted(groups, key=str):
+                gm = groups[g]
+                gb = sum(m["bare"] for m in gm)
+                ge = sum(m["enhanced"] for m in gm)
+                gh = [m["id"] for m in gm if m["bare"] and not m["enhanced"]]
+                print(f"{dim} {g}: n={len(gm)} bare={gb}/{len(gm)} "
+                      f"enhanced={ge}/{len(gm)} "
+                      f"gain={(ge-gb)/len(gm)*100:+.1f}pp "
+                      f"harmful={gh} ({len(gh)/len(gm):.1%})")
+    return 2 if over else 0
 
 
 if __name__ == "__main__":

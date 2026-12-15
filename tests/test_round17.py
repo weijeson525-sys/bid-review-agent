@@ -35,7 +35,7 @@ verdicts = {"H1": {"id": "H1", "label": "误报", "type": "程序叙述",
             "H2": {"id": "H2", "label": "误报", "type": "表单残留",
                    "reason": "x"}}
 # H3 missing verdict -> keep
-stats = cs.apply_verdicts(hits, verdicts)
+stats = cs.apply_verdicts(hits, verdicts, allow_single_judge=True)
 check("guard veto keeps 联合体禁令", hits[0]["category"] == "资格门槛"
       and stats["kept_guard_veto"] == 1)
 check("clear false alarm downgraded, original preserved",

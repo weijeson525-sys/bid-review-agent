@@ -137,7 +137,14 @@ def guard_keep(h):
         r"|不得参加|未被列入|不接受联合体|不得分包|不得转包"
         r"|[★▲][^。；]{0,40}(须|应|必须|提供|不低于|不超过)"
         r"|(签字|盖章|加盖公章)[^。；]{0,12}(须|应|必须)"
-        r"|(须|应|必须)[^。；]{0,12}(签字|盖章|加盖公章)", text)
+        r"|(须|应|必须)[^。；]{0,12}(签字|盖章|加盖公章)"
+        # round22 R22-02: submission hard shapes are substantive --
+        # a pointer/negation segment must not exempt a later
+        # 逾期不予受理/解密/投标有效期 segment on the same line
+        r"|逾期[^。；]{0,20}(拒收|不予受理|无效|拒绝)"
+        r"|解密|密封[^。；]{0,20}(正本|副本|份)"
+        r"|保证金[^。；]{0,20}(到账|截止|缴纳)"
+        r"|投标有效期[^。；]{0,20}\d+\s*(天|日|个月)", text)
     _pointer = re.search(
         r"(详见|见|参见)[^。；]{0,24}(前附表|招标公告|磋商公告|投标人须知|"
         r"供应商须知|第\s*[\d.]+\s*[条章节项]|附件|一览表)", text)
@@ -264,11 +271,26 @@ VERIFY_SYSTEM = """你是审标覆盖护栏的对抗复核员。另一判定员�
 只输出JSON数组 {"id":"...","label":"真命中或误报","type":"...","reason":"一句话"}，不许漏条。"""
 
 
+def _clip(text, limit):
+    """Head+tail clip with explicit marker (round22 F19/R22-04):
+    a duty after char 400 must not be invisible to both judges;
+    prev context keeps its tail (nearest the hit), not its head."""
+    text = text or ""
+    if len(text) <= limit:
+        return text
+    half = limit // 2
+    return text[:half] + "…[截断%d字]…" % (len(text) - limit) + text[-half:]
+
+
 def adjudicate_batch(hits, model=None, system=None):
+    _ids = [h["id"] for h in hits]
+    if len(set(_ids)) != len(_ids):
+        raise PoolError("输入命中 id 重复，拒绝判定（一条判定会扇出到"
+                        "多条输入）: %s" % _ids)
     payload = [{"id": h["id"], "category": "/".join(_categories(h)),
                 "keyword": h.get("keyword", ""),
-                "prev": (h.get("context_prev") or "")[:160],
-                "text": h.get("text", "")[:400],
+                "prev": (h.get("context_prev") or "")[-160:],
+                "text": _clip(h.get("text", ""), 400),
                 "next": (h.get("context_next") or "")[:160]}
                for h in hits]
     prompt = ("逐条判定以下 %d 条，id 依次为 %s，必须恰好返回 %d 条。\n"
@@ -283,25 +305,61 @@ def adjudicate_batch(hits, model=None, system=None):
     if not m:
         raise PoolError("语义判定输出无JSON数组: %s" % txt[:200])
     rows = json.loads(m.group(0))
-    return {r["id"]: r for r in rows if isinstance(r, dict) and r.get("id")}, \
-        res.get("usage")
+    if not isinstance(rows, list):
+        raise PoolError("语义判定输出不是JSON数组")
+    # round22 F19/R22-03: duplicate/foreign ids never silently
+    # overwrite.  A duplicated id keeps the conservative verdict
+    # （真命中 wins over 误报）; foreign ids are a protocol error.
+    want = {h["id"] for h in hits}
+    out = {}
+    for r in rows:
+        if not isinstance(r, dict) or not r.get("id"):
+            raise PoolError("语义判定输出含坏结构条目: %r" % (r,))
+        if r["id"] not in want:
+            raise PoolError("语义判定输出含陌生 id: %s" % r["id"])
+        prev = out.get(r["id"])
+        if prev is None or (prev.get("label") != "真命中"
+                            and r.get("label") == "真命中"):
+            out[r["id"]] = r
+    return out, res.get("usage")
 
 
-def apply_verdicts(hits, verdicts, verify=None):
+def _restore_categories(h):
+    """round22 R22-01: a keep verdict must restore the original
+    categories -- semantic_label=真命中 with categories still
+    语义降级 is a pseudo-keep that leaves the red line outside
+    the main queue on re-runs / resume / changed verdicts."""
+    orig = h.get("downgraded_from")
+    if orig:
+        h["categories"] = list(orig)
+        h["category"] = orig[0] if orig else h.get("category", "")
+        h.pop("downgrade_reason", None)
+
+
+def apply_verdicts(hits, verdicts, verify=None,
+                   allow_single_judge=False):
     """Mutate hits in place; return stats. Downgrade only on
-    model 误报 + allowed type + guard pass + (when verify given)
-    adversarial second judge also 误报. Everything else keeps.
-    Round17 measured single-judge true loss 17/239 (7.1%) on the
-    labelled 400 -- dual agreement is the zero-harm gate."""
+    model 误报 + allowed type + guard pass + adversarial second
+    judge also 误报. Everything else keeps.  Round17 measured
+    single-judge true loss 17/239 (7.1%) -- dual agreement is
+    the gate, so verify=None FAILS CLOSED (round22 R22-05: a
+    forgotten parameter must not bypass the second judge;
+    single-judge experiments pass allow_single_judge=True
+    explicitly and are counted in stats)."""
     stats = Counter()
+    if verify is None and allow_single_judge:
+        stats["single_judge_mode"] += 1
     for h in hits:
         v = verdicts.get(h["id"])
         if v is None:
             h["semantic_label"] = "真命中"
             h["semantic_reason"] = "判定缺条，按真命中保留"
             stats["missing_kept"] += 1
+            _restore_categories(h)
             continue
         label, typ = v.get("label"), v.get("type")
+        if not isinstance(typ, str):
+            typ = None
         h["semantic_label"] = label if label in ("真命中", "误报") else "真命中"
         h["semantic_type"] = typ
         h["semantic_reason"] = (v.get("reason") or "")[:200]
@@ -311,6 +369,10 @@ def apply_verdicts(hits, verdicts, verify=None):
             h["semantic_label"] = "真命中"
             h["semantic_reason"] += "（误报类型不在允许集，保留）"
             stats["kept_bad_type"] += 1
+        elif verify is None and not allow_single_judge:
+            h["semantic_label"] = "真命中"
+            h["semantic_reason"] += "（无对抗复核结果，fail-closed保留）"
+            stats["kept_no_verify"] += 1
         elif verify is not None and \
                 (verify.get(h["id"]) or {}).get("label") != "误报":
             h["semantic_label"] = "真命中"
@@ -329,11 +391,14 @@ def apply_verdicts(hits, verdicts, verify=None):
             h["guard_shape"] = shape
             stats["guard_veto:" + shape] += 1
         else:
-            h["downgraded_from"] = _categories(h)
+            if _categories(h) != [SEMANTIC_CATEGORY]:
+                h["downgraded_from"] = _categories(h)
             h["downgrade_reason"] = "语义判定:%s" % typ
             h["categories"] = [SEMANTIC_CATEGORY]
             h["category"] = SEMANTIC_CATEGORY
             stats["downgraded"] += 1
+        if h.get("semantic_label") == "真命中":
+            _restore_categories(h)
     return stats
 
 
@@ -402,7 +467,9 @@ def main():
         except (PoolError, json.JSONDecodeError) as e:
             print("POOL_ERROR: %s" % e, file=sys.stderr)
             return 2
-    stats = apply_verdicts(targets, verdicts, verify=verify)
+    stats = apply_verdicts(
+        targets, verdicts, verify=verify,
+        allow_single_judge=(a.verify_model == "none"))
     # round21 census, second ledger: first-judge 误报 verdicts the
     # guard blocked before verify (apply_verdicts only sees the ones
     # both judges downgraded). Fresh-sample run had prompt layer

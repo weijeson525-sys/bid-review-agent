@@ -85,7 +85,7 @@ hits = [hit("乙方违约的，甲方有权解除合同并追究违约责任。"
 hits[1]["id"] = "H2"
 verdicts = {h["id"]: {"label": "误报", "type": "合同执行",
                       "reason": "x"} for h in hits}
-stats = cs.apply_verdicts(hits, verdicts)
+stats = cs.apply_verdicts(hits, verdicts, allow_single_judge=True)
 check("census counts contract veto",
       stats.get("guard_veto:违约解除赔偿") == 1
       and stats.get("downgraded") == 1
