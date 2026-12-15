@@ -65,6 +65,11 @@ CASES = [
     # discount named alarms; self-consistent version stays silent
     ("check_consistency.py", "quote-lane-bad.txt", 2),
     ("check_consistency.py", "quote-lane-good.txt", 0),
+    # round18 count/quota lane: 定额/份数/分配/比例/每X配Y/分项下限
+    ("check_counts.py", ["count-lane-bid.txt", "--tender",
+                         "count-lane-tender.txt"], 2),
+    ("check_counts.py", ["count-lane-good.txt", "--tender",
+                         "count-lane-tender.txt"], 0),
 ]
 
 

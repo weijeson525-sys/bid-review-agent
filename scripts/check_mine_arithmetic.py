@@ -92,9 +92,11 @@ def recompute(chk):
     if t == "allocation":
         tp, bp = chk["tender_parts"], chk["bid_parts"]
         diff = len(tp) == len(bp) and any(x != y for x, y in zip(tp, bp))
+        # round18: correct须含不符位置的招标正确值, 任一分项值不算
         correct_vars = set()
-        for x in tp:
-            correct_vars |= num_variants(x)
+        for x, y in zip(tp, bp):
+            if x != y:
+                correct_vars |= num_variants(x)
         return (diff, correct_vars,
                 f"tender={tp} bid={bp}",
                 [num_variants(x) for x in tp + bp])

@@ -51,6 +51,19 @@ definition/form shapes behind guardrails.
 Exit 2: any alarm-grade (P0/P1) 未响应/矛盾/未找到证据/部分响应,
         invalid evidence, coverage gap.
 Exit 3: pool 429/503 hard stop.
+
+Round18 batch-degenerate governance: every batch is censused on
+return (degenerate_probe.batch_census, exact id-set equality).
+Empty/short/parse/refusal returns are degenerate output, NOT a rate
+signal: the missing subset is retried missing-only once, then split
+(<=5 chunks, then halves, then singles with a补判 note) until it
+recovers or the call budget runs out. A 429/503 (PoolRateLimit) is
+the opposite: hard stop immediately, never split-retried, partial
+results + explicit missing list are written and exit is 3. Missing
+clauses are always listed by id/grade in summary.missing_detail and
+on stderr -- never silently dropped. Oversize prompts (>28k chars,
+pool-call input ceiling: empty content then 503) auto-enable
+chunked retrieval before the first call instead of burning retries.
 """
 import argparse
 import json
@@ -59,6 +72,7 @@ import sys
 from collections import Counter
 
 from pool_call import chat, PoolRateLimit, PoolError
+from degenerate_probe import batch_census, REFUSAL as _REFUSAL_MARKERS
 
 GENERIC_CLAUSES = [
     ("G01", "投标总价唯一：投标函/报价表/汇总表各处总价一致，无双报价或备选报价"),
@@ -1343,29 +1357,63 @@ def retrieve(clause_text, chunks, topk=3):
     return [c for s, c in scored[:topk] if s > 0] or [scored[0][1]]
 
 
+class BatchDegenerate(PoolError):
+    # Degenerate batch output (empty/short/parse/refusal/truncated).
+    # Distinct from PoolRateLimit (429/503 hard stop, never retried):
+    # a degenerate batch may be split and retried smaller.
+    def __init__(self, kind, detail=""):
+        super().__init__("%s: %s" % (kind, detail))
+        self.kind = kind
+        self.detail = detail
+
+
+# Config/fatal PoolErrors must not be split-retried: splitting cannot
+# fix a missing env var, and each retry resends tender+bid.
+_FATAL_POOL = ("缺少环境变量", "timeout 须", "key entry not found")
+
+
+def _classify_pool_error(e):
+    msg = str(e)
+    if any(x in msg for x in _FATAL_POOL):
+        return None  # fatal, re-raise as PoolError
+    if "finish_reason=length" in msg or "被截断" in msg:
+        return BatchDegenerate("truncated", msg[:200])
+    # chat() retries empty-200 twice internally then raises PoolError
+    # with status=200: the oversize/empty-return shape, split-
+    # retryable (preflight should have chunked). Other transport
+    # failures also get the split path, bounded by the call budget.
+    # Never 429/503: those arrive as PoolRateLimit before this point.
+    return BatchDegenerate("pool_error_or_empty", msg[:200])
+
+
 def parse_json_array(txt):
-    """First decodable JSON array in txt (round13: model may prefix a
-    bracketed label like [判定结果] before the array; greedy bracket match
-    then feeds label+array to json.loads -> Extra data crash, whole
-    lane lost). Scan each '[' with raw_decode, return first list."""
+    # First decodable JSON array in txt (round13: model may prefix a
+    # bracketed label; greedy match feeds label+array to json.loads
+    # and crashes the whole lane). Round18: no array =
+    # BatchDegenerate (empty/refusal/parse), caller split-retries.
+    body = (txt or "").strip()
+    if not body:
+        raise BatchDegenerate("empty_text", "模型返回空内容")
     dec = json.JSONDecoder()
-    for i, ch in enumerate(txt):
+    for i, ch in enumerate(body):
         if ch != "[":
             continue
         try:
-            obj, _ = dec.raw_decode(txt[i:])
+            obj, _ = dec.raw_decode(body[i:])
         except ValueError:
             continue
         if isinstance(obj, list):
             return obj
-    raise PoolError("语义判定输出无JSON数组: " + txt[:200])
+    low = body.lower()
+    if any(w in low for w in _REFUSAL_MARKERS):
+        raise BatchDegenerate("refusal_or_tool_ask", body[:200])
+    raise BatchDegenerate("parse_error", body[:200])
 
 
 def sanitize_findings(findings):
-    """Drop non-dict findings / coerce text fields (round13: a batch
-    returned bare ints in the array; census f.get crashed after all
-    13 batches, losing the whole lane). Dropped items surface via
-    missing_ids census, never silently pass."""
+    # Drop non-dict findings / coerce text fields (round13: bare ints
+    # crashed census after all batches). Dropped items surface via
+    # missing_ids census, never silently pass.
     clean, dropped = [], 0
     flat = []
     for f in findings:  # round15: retry batches returned nested lists
@@ -1384,9 +1432,52 @@ def sanitize_findings(findings):
     return clean, dropped
 
 
-def judge_batch_chunked(tender, bid, clauses, chunk_chars=3000, topk=3):
-    """Judge a batch against retrieved bid excerpts only (long bids).
-    Returns (findings, sec, retrieval_map clause_id->[chunk_ids])."""
+def audit_batch(raw_findings, clauses):
+    census = batch_census(raw_findings, [c["id"] for c in clauses])
+    accepted = []
+    for f in census["accepted"]:
+        f = dict(f)
+        for k in ("evidence", "reason", "verdict", "id"):
+            if f.get(k) is not None and not isinstance(f.get(k), str):
+                f[k] = str(f[k])
+        accepted.append(f)
+    audit = {k: census[k] for k in
+        ("expected_ids", "accepted_ids", "missing_ids",
+         "extra_ids", "dup_ids", "dropped_non_dict",
+         "nested_lists", "raw_count", "equal_length", "kind")}
+    return accepted, audit
+
+
+def _batch_tail(clauses, note=""):
+    tail = ("\n\n逐条判定以上 %d 条，只输出 JSON 数组。等长自检"
+        "（输出前必须核对）：数组长度恰好等于 %d，id 集合与 %s "
+        "完全一致，一条不许少、不许合并、不许多加、不许重复。"
+        % (len(clauses), len(clauses),
+         ",".join(c["id"] for c in clauses)))
+    if note:
+        tail += "\n" + note
+    return tail
+
+
+def _call_pool(prompt):
+    try:
+        res = chat([{"role": "system", "content": SYSTEM},
+         {"role": "user", "content": prompt}],
+         max_tokens=8000, timeout=900)
+    except PoolRateLimit:
+        raise
+    except PoolError as e:
+        deg = _classify_pool_error(e)
+        if deg is None:
+            raise
+        raise deg
+    txt = (res.get("content") or "").strip()
+    txt = re.sub(r"^```(?:json)?|```$", "", txt, flags=re.M).strip()
+    return parse_json_array(txt), res.get("sec")
+
+
+def judge_batch_chunked(tender, bid, clauses, chunk_chars=3000,
+    topk=3, note=""):
     chunks = split_chunks(bid, size=chunk_chars)
     picked, rmap = {}, {}
     for c in clauses:
@@ -1394,43 +1485,170 @@ def judge_batch_chunked(tender, bid, clauses, chunk_chars=3000, topk=3):
         rmap[c["id"]] = [h["id"] for h in hits]
         for h in hits:
             picked[h["id"]] = h
-    excerpt = "\n\n".join("【标书片段 %s】\n%s" % (h["id"], h["text"])
-                           for h in sorted(picked.values(),
-                                           key=lambda x: x["start"]))
-    clause_txt = "\n".join("%s: %s（相关片段 %s）"
-                            % (c["id"], c["text"], ",".join(rmap[c["id"]]))
-                            for c in clauses)
-    prompt = ("【招标文件】\n" + tender +
-              "\n\n【投标文件相关片段（长标书切分检索所得，非全文；"
-              "片段外内容视为未提供，证据只能摘自片段）】\n" + excerpt +
-              "\n\n【待判定条款】\n" + clause_txt +
-              "\n\n逐条判定以上 %d 条，输出 JSON 数组。必须恰好返回 %d 条，"
-              "id 依次为 %s，一条不许少、不许合并。"
-              % (len(clauses), len(clauses),
-                 ",".join(c["id"] for c in clauses)))
-    res = chat([{"role": "system", "content": SYSTEM},
-                {"role": "user", "content": prompt}],
-               max_tokens=8000, timeout=900)
-    txt = res["content"].strip()
-    txt = re.sub(r"^```(?:json)?|```$", "", txt, flags=re.M).strip()
-    return parse_json_array(txt), res.get("sec"), rmap
+    excerpt = "\n\n".join(
+        "\n%s" % (h["id"], h["text"])
+        for h in sorted(picked.values(), key=lambda x: x["start"]))
+    clause_txt = "\n".join(
+        "%s: %s（相关片段 %s）" % (c["id"], c["text"],
+         ",".join(rmap[c["id"]]))
+        for c in clauses)
+    prompt = ("\n" + tender +
+        "\n\n\n" + excerpt +
+        "\n\n\n" + clause_txt +
+        _batch_tail(clauses, note))
+    raw, sec = _call_pool(prompt)
+    return raw, sec, rmap, len(prompt)
 
 
-def judge_batch(tender, bid, clauses):
-    clause_txt = "\n".join("%s: %s" % (c["id"], c["text"]) for c in clauses)
-    prompt = ("【招标文件】\n" + tender + "\n\n【投标文件】\n" + bid +
-              "\n\n【待判定条款】\n" + clause_txt +
-              "\n\n逐条判定以上 %d 条，输出 JSON 数组。必须恰好返回 %d 条，"
-              "id 依次为 %s，一条不许少、不许合并。"
-              % (len(clauses), len(clauses),
-                 ",".join(c["id"] for c in clauses)))
-    res = chat([{"role": "system", "content": SYSTEM},
-                {"role": "user", "content": prompt}],
-               max_tokens=8000, timeout=900)
-    txt = res["content"].strip()
-    txt = re.sub(r"^```(?:json)?|```$", "", txt, flags=re.M).strip()
-    return parse_json_array(txt), res.get("sec")
+def judge_batch(tender, bid, clauses, note=""):
+    clause_txt = "\n".join("%s: %s" % (c["id"], c["text"])
+        for c in clauses)
+    prompt = ("\n" + tender + "\n\n\n" + bid +
+        "\n\n\n" + clause_txt +
+        _batch_tail(clauses, note))
+    raw, sec = _call_pool(prompt)
+    return raw, sec, len(prompt)
 
+
+def _split_missing(missing, no_progress):
+    # Split strategy for a missing subset (round18). First failure
+    # with a small subset (<=5) retries missing-only as one batch
+    # (round15 shape, often recovers). No progress, or a large
+    # subset, splits: >5 into 5-chunks (known-good size), <=5 into
+    # halves, 1 stays single for noted retries. [] = give up.
+    if len(missing) == 1:
+        return [missing] if no_progress < 2 else []
+    if not no_progress and len(missing) <= 5:
+        return [missing]
+    if len(missing) > 5:
+        return [missing[i:i + 5]
+                for i in range(0, len(missing), 5)]
+    half = (len(missing) + 1) // 2
+    return [missing[:half], missing[half:]]
+
+
+def collect_findings(clauses, plan, judge_one, max_calls=None,
+                     log=lambda *a: None):
+    # Batch orchestration with degenerate split-retry (round18).
+    # judge_one(batch, note) -> (raw_findings, sec, prompt_chars);
+    # may raise BatchDegenerate (split-retry), PoolRateLimit
+    # (propagates immediately: 429/503 hard stop, caller reports
+    # partial + missing), PoolError (fatal config, propagates).
+    # Returns (findings_by_id, audit_log, stats). Every call/split/
+    # give-up is audited; unresolved ids explicit, never silent.
+    # Call budget bounds pool burn when the model degenerates on
+    # every batch (each call resends tender+bid): default
+    # initial + 3*ceil(n/5) + 10.
+    import math
+    if max_calls is None or max_calls <= 0:
+        max_calls = len(plan) + 3 * math.ceil(len(clauses) / 5) + 10
+    by_id, audit_log = {}, []
+    attempts = {c["id"]: 0 for c in clauses}
+    last_kind = {}
+    initial_missing = None
+    calls = 0
+    queue = [(b, 0, "initial") for b in plan]
+    budget_exhausted = False
+    while queue:
+        if calls >= max_calls:
+            budget_exhausted = True
+            break
+        batch, no_prog, stage = queue.pop(0)
+        batch = [c for c in batch if c["id"] not in by_id]
+        if not batch:
+            continue
+        note = ""
+        if stage != "initial":
+            note = ("上一批未返回或返回不全，本批只补判这 %d 条：%s。"
+                    "逐条判定，一条不许少。"
+                    % (len(batch),
+                       ",".join(c["id"] for c in batch)))
+        for c in batch:
+            attempts[c["id"]] += 1
+        calls += 1
+        try:
+            raw, sec, prompt_chars = judge_one(batch, note)
+        except PoolRateLimit as e:
+            # Hard stop: attach partial state so caller can write
+            # explicit partial + missing list, exit 3. No retry.
+            e.partial_by_id = dict(by_id)
+            e.partial_audit = list(audit_log)
+            e.partial_attempts = dict(attempts)
+            e.partial_last_kind = dict(last_kind)
+            e.partial_calls = calls
+            raise
+        except BatchDegenerate as e:
+            audit = {"stage": stage,
+                     "expected_ids": [c["id"] for c in batch],
+                     "accepted_ids": [],
+                     "missing_ids": [c["id"] for c in batch],
+                     "extra_ids": [], "dup_ids": [],
+                     "dropped_non_dict": 0, "raw_count": 0,
+                     "equal_length": False, "kind": e.kind,
+                     "detail": e.detail[:200], "sec": None,
+                     "prompt_chars": None, "no_progress": no_prog}
+            audit_log.append(audit)
+            for c in batch:
+                last_kind[c["id"]] = e.kind
+            log("[semantic] degenerate batch kind=%s ids=%s stage=%s"
+                % (e.kind, ",".join(audit["expected_ids"]), stage))
+            accepted, missing = [], batch
+        else:
+            accepted, audit = audit_batch(raw, batch)
+            audit.update({"stage": stage, "sec": sec,
+                          "prompt_chars": prompt_chars,
+                          "no_progress": no_prog})
+            audit_log.append(audit)
+            for f in accepted:
+                by_id[f["id"]] = f
+            missing = [c for c in batch if c["id"] not in by_id]
+            for c in missing:
+                last_kind[c["id"]] = audit["kind"]
+            if not audit["equal_length"]:
+                log("[semantic] unequal batch kind=%s expected=%d "
+                    "accepted=%d missing=%s extra=%s dup=%s"
+                    % (audit["kind"], len(batch), len(accepted),
+                       ",".join(audit["missing_ids"]) or "-",
+                       ",".join(str(x) for x in audit["extra_ids"])
+                       or "-",
+                       ",".join(str(x) for x in audit["dup_ids"])
+                       or "-"))
+        if stage == "initial" and initial_missing is None and not any(
+                q[2] == "initial" for q in queue):
+            initial_missing = [c["id"] for c in clauses
+                               if c["id"] not in by_id]
+        if not missing:
+            continue
+        progress = len(accepted) > 0
+        subs = _split_missing(missing,
+                              0 if progress else no_prog + 1)
+        if not subs:
+            log("[semantic] give up missing ids=%s (explicit "
+                "unresolved, not silent)"
+                % ",".join(c["id"] for c in missing))
+            continue
+        for sub in subs:
+            queue.append((sub, 0 if progress else no_prog + 1,
+                          "retry" if len(sub) == len(missing)
+                          and len(missing) <= 5 else "split"))
+    if initial_missing is None:
+        initial_missing = [c["id"] for c in clauses
+                           if c["id"] not in by_id]
+    unresolved = [c["id"] for c in clauses if c["id"] not in by_id]
+    if budget_exhausted and unresolved:
+        log("[semantic] batch call budget exhausted (%d calls), "
+            "unresolved ids=%s (explicit, not silent)"
+            % (calls, ",".join(unresolved)))
+    stats = {"batch_calls": calls, "max_batch_calls": max_calls,
+             "budget_exhausted": budget_exhausted,
+             "initial_missing_ids": initial_missing,
+             "recovered_ids": [i for i in initial_missing
+                               if i in by_id],
+             "unresolved_ids": unresolved,
+             "attempts": attempts, "last_kind": last_kind,
+             "degenerate_kinds": dict(Counter(
+                 a["kind"] for a in audit_log if a["kind"] != "ok"))}
+    return by_id, audit_log, stats
 
 def main():
     ap = argparse.ArgumentParser(description=__doc__)
@@ -1457,6 +1675,9 @@ def main():
                     help="priority模式P2余下确定性抽样率")
     ap.add_argument("--p2-batch", type=int, default=25,
                     help="P2粗判批大小（每批重发招标+标书，大批省重发）")
+    ap.add_argument("--max-batch-calls", type=int, default=0,
+                    help="批次调用预算上限（退化拆批重试总调用数）；"
+                         "0=自动 initial+3*ceil(n/5)+10")
     a = ap.parse_args()
 
     tender = open(a.tender, encoding="utf-8", errors="replace").read()
@@ -1524,81 +1745,93 @@ def main():
                   if ln.strip()]
 
     chunk_chars = a.chunk_chars or (3000 if len(bid) > 30000 else 0)
-    findings, secs, rmap_all = [], [], {}
+    # Round18 oversize preflight: pool-call ceiling ~28k chars per
+    # call (over -> empty content, then 503 exhaustion). Splitting
+    # clauses cannot fix an oversize tender+bid resent every batch,
+    # so reduce context (chunked retrieval) BEFORE the first call.
+    context_reduction = None
+    est_prompt = len(tender) + len(bid) + 2000
+    if not chunk_chars and est_prompt > 28000:
+      chunk_chars = 3000
+      context_reduction = ("est_prompt_chars=%d>28000, auto "
+       "chunked retrieval 3000" % est_prompt)
+      print("[semantic] oversize preflight: %s" % context_reduction,
+       file=sys.stderr)
+    if len(tender) > 24000:
+      print("[semantic] WARNING tender alone %d chars near pool "
+       "input ceiling; chunking bid may not suffice, empty/503 "
+       "risk remains explicit" % len(tender), file=sys.stderr)
     # batch plan: alarm-grade at --batch, P2 coarse at --p2-batch
-    # (each batch resends tender+bid, so P2 batch size is the main
-    # burden lever after selection)
     _plan = []
-    for _grp, _bs in (([c for c in clauses if c.get("grade") != "P2"],
-                       a.batch),
-                      ([c for c in clauses if c.get("grade") == "P2"],
-                       a.p2_batch)):
-        for _i in range(0, len(_grp), _bs):
-            _plan.append(_grp[_i:_i + _bs])
+    for _grp, _bs in (([c for c in clauses
+       if c.get("grade") != "P2"], a.batch),
+      ([c for c in clauses if c.get("grade") == "P2"],
+       a.p2_batch)):
+      for _i in range(0, len(_grp), _bs):
+        _plan.append(_grp[_i:_i + _bs])
+    rmap_all = {}
+    def judge_one(batch, note):
+      if chunk_chars:
+        raw, sec, rmap, pc = judge_batch_chunked(
+          tender, bid, batch, chunk_chars=chunk_chars, note=note)
+        rmap_all.update(rmap)
+        return raw, sec, pc
+      return judge_batch(tender, bid, batch, note=note)
+    rate_limit_stop = None
     try:
-        for _bi, batch in enumerate(_plan):
-            i = _bi * a.batch
-            if chunk_chars:
-                got, sec, rmap = judge_batch_chunked(
-                    tender, bid, batch, chunk_chars=chunk_chars)
-                rmap_all.update(rmap)
-            else:
-                got, sec = judge_batch(tender, bid, batch)
-            secs.append(sec)
-            findings.extend(got)
-            print("[semantic] batch %d clauses=%d sec=%s chunk=%s"
-                  % (i // a.batch + 1, len(batch), sec, chunk_chars or "-"),
-                  file=sys.stderr)
+      by_id, audit_log, stats = collect_findings(
+        clauses, _plan, judge_one,
+        max_calls=a.max_batch_calls or None,
+        log=lambda m: print(m, file=sys.stderr))
     except PoolRateLimit as e:
-        print("RATE_LIMIT_STOP: %s" % e, file=sys.stderr)
-        return 3
+      # 429/503 hard stop: never split-retried. Partial findings
+      # + explicit missing list are still written, exit 3.
+      rate_limit_stop = str(e)
+      by_id = getattr(e, "partial_by_id", {})
+      audit_log = getattr(e, "partial_audit", [])
+      _att = getattr(e, "partial_attempts", {})
+      _lk = getattr(e, "partial_last_kind", {})
+      _unres = [c["id"] for c in clauses if c["id"] not in by_id]
+      stats = {"batch_calls": getattr(e, "partial_calls", 0),
+       "max_batch_calls": a.max_batch_calls or None,
+       "budget_exhausted": False, "initial_missing_ids": _unres,
+       "recovered_ids": [], "unresolved_ids": _unres,
+       "attempts": _att, "last_kind": _lk,
+       "degenerate_kinds": dict(Counter(
+        x["kind"] for x in audit_log if x["kind"] != "ok"))}
+      print("RATE_LIMIT_STOP: %s" % e, file=sys.stderr)
     except PoolError as e:
-        print("POOL_ERROR: %s" % e, file=sys.stderr)
-        return 2
-
-    # round13: batches return fewer/non-dict findings (S1 116/146
-    # clauses); census caught it but lane shipped incomplete.
-    # round15: a single same-size retry batch often degenerates whole
-    # (S1/S2/S3/S5 each still missing exactly one batch of 10-20,
-    # generic G01/G02 among them -- two harmful flips traced to this).
-    # Retry in small batches of 5, up to two rounds.
-    for _round in range(2):
-        _clean, _ = sanitize_findings(findings)
-        _got = {f.get("id") for f in _clean}
-        _missing = [c for c in clauses if c["id"] not in _got]
-        if not _missing:
-            break
-        print("[semantic] retrying %d missing clauses (round %d, "
-              "batch 5)" % (len(_missing), _round + 1), file=sys.stderr)
-        try:
-            for i in range(0, len(_missing), 5):
-                batch = _missing[i:i + 5]
-                if chunk_chars:
-                    got, sec, rmap = judge_batch_chunked(
-                        tender, bid, batch, chunk_chars=chunk_chars)
-                    rmap_all.update(rmap)
-                else:
-                    got, sec = judge_batch(tender, bid, batch)
-                secs.append(sec)
-                findings.extend(got)
-        except PoolRateLimit as e:
-            print("RATE_LIMIT_STOP: %s" % e, file=sys.stderr)
-            return 3
-        except PoolError as e:
-            print("[semantic] missing-clause retry failed, keeping "
-                  "first pass: %s" % e, file=sys.stderr)
-            break
-    findings, dropped = sanitize_findings(findings)
-    if dropped:
-        print("[semantic] dropped %d non-dict findings (degenerate "
-              "batch output); affected clauses show in missing_ids"
-              % dropped, file=sys.stderr)
+      print("POOL_ERROR: %s" % e, file=sys.stderr)
+      return 2
+    findings = [by_id[c["id"]] for c in clauses if c["id"] in by_id]
+    secs = [x.get("sec") for x in audit_log]
+    dropped = sum(x.get("dropped_non_dict", 0) for x in audit_log)
     bid_norm = norm(bid)
     want = [c["id"] for c in clauses]
     got_ids = [f.get("id") for f in findings]
     missing = [i for i in want if i not in got_ids]
-    extra = [i for i in got_ids if i not in want]
-    dup = [i for i in set(got_ids) if got_ids.count(i) > 1]
+    # extra/dup/dropped come from per-batch audits (round18): they
+    # were excluded from findings but must stay explicit + gated.
+    extra = sorted({str(x) for a_ in audit_log
+                    for x in a_.get("extra_ids", [])})
+    dup = sorted({str(x) for a_ in audit_log
+                  for x in a_.get("dup_ids", [])})
+    clause_of = {c["id"]: c for c in clauses}
+    missing_detail = [
+        {"id": i, "grade": clause_of[i].get("grade", "P1"),
+         "text": clause_of[i].get("text", "")[:120],
+         "attempts": stats["attempts"].get(i, 0),
+         "last_kind": stats["last_kind"].get(i, "not_attempted")}
+        for i in missing]
+    if missing:
+        print("[semantic] MISSING %d/%d clauses (explicit, not "
+              "silent): %s" % (len(missing), len(want),
+                               ",".join(
+                                   "%s(%s,%s,尝试%d)" % (
+                                       d["id"], d["grade"],
+                                       d["last_kind"], d["attempts"])
+                                   for d in missing_detail)),
+              file=sys.stderr)
     valid_verdicts = {"响应", "部分响应", "未响应", "矛盾", "未找到证据"}
     def sig_nums(txt):
         # small integers and years match everything; only significant
@@ -1654,7 +1887,23 @@ def main():
                "dispositions": dict(Counter(
                    c.get("disposition", "-") for c in clauses_all)),
                "findings": len(findings),
-               "missing_ids": missing, "extra_ids": extra, "dup_ids": dup,
+               "complete": not missing and not rate_limit_stop,
+               "rate_limit_stop": rate_limit_stop,
+               "missing_ids": missing, "missing_detail": missing_detail,
+               "missing_rate": (len(missing) / len(want)) if want else 0,
+               "initial_missing_ids": stats["initial_missing_ids"],
+               "initial_missing_rate": (
+                   len(stats["initial_missing_ids"]) / len(want))
+               if want else 0,
+               "recovered_ids": stats["recovered_ids"],
+               "batch_calls": stats["batch_calls"],
+               "max_batch_calls": stats["max_batch_calls"],
+               "budget_exhausted": stats["budget_exhausted"],
+               "degenerate_kinds": stats["degenerate_kinds"],
+               "dropped_non_dict": dropped,
+               "context_reduction": context_reduction,
+               "batch_audit": audit_log,
+               "extra_ids": extra, "dup_ids": dup,
                "verdicts": dict(Counter(f["verdict"] for f in findings)),
                "evidence_invalid": sum(1 for f in findings
                                        if f.get("evidence")
@@ -1674,6 +1923,8 @@ def main():
                                 " [双路命中]" if f["cross_script"] else "",
                                 (f.get("reason") or "")[:120]))
     print(json.dumps(summary, ensure_ascii=False))
+    if rate_limit_stop:
+        return 3
     return 2 if (bad or missing or extra or dup
                  or summary["evidence_invalid"]) else 0
 

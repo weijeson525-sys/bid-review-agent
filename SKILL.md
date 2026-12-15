@@ -526,3 +526,55 @@ round15 口径冲突就此关闭，标注口径不变（合同章甲/乙方义�
   combined过门有效34/35、裸模34/35，配对差0 CI含零；
   有害翻转1。2号F181同字节监控环无新机制，借零误伤门
   口径管coverage降级。
+
+## round18 A路 严提示造题回归（未升版，协调者统一发版）
+
+- 新增 `scripts/make_mine_prompts.py`：造题算术不再交给造题模型
+  自算——每雷 check/correct/subtype 脚本预计算写死进严提示
+  （15 雷/份覆盖 12 型：count_sum×2/quota/allocation/
+  amount_sum 句式+表格/unit_price 句式+表格/tax/discount/
+  date_expiry/cert_deadline/date_order/duration_span/
+  delivery_effective），模型只把给定数值/日期逐字嵌入正文并
+  逐字复制 quote；招标规则句明写判定口径（届满=起算+期限-1天、
+  验收不得早于竣工、证书覆盖截止日、交付不早于生效）。
+  税率/下浮率写阿拉伯百分号（13%/5%），中文「百分之十三」
+  会使脚本 tax/discount 车道失效（round18 首批实测后迭代）。
+  M01/M02 两组团队分段写防合并；JSON 三键/mines 恰 15 条写死
+  （非遗主题曾两度漏 mines 数组）。
+- 实测（Astra 造题 8 份文博合成 120 雷，号池 gpt-latest
+  盲审 lane/bare/裁判，造题盲审分离）：算术门过 114/120，
+  裁判原始有效率 113/120=94.2% CI[88.4,97.1]（round17 50%、
+  round16 严提示批 75%，目标 90% 达成），过门有效率
+  113/114=99.1% 双报；无效 7 雷以第二组 count_sum 被合并/
+  写自洽为主（5/7）。combined 110/113=97.3% vs 裸模
+  113/113=100%，配对差 -2.7pp cluster CI[-5.3,-0.9] 含负
+  不含零，如实报不宣称优于裸模；有害翻转 3 雷全为表格报价
+  （amount_sum 表格 1、unit_price 表格 2）：lane reason 已
+  提及该错但 evidence 锚定另一雷，裁判按证据锚定判未命中
+  （reason 口径敏感性 combined 113/113、差 0）。lane
+  95.6%、脚本 52.2%（allocation/date_expiry/discount/
+  duration_span 脚本 0/8，靠语义车道兜底）。
+- 裁判口径明写（make_judge_prompts valid 判定口径段）+
+  算术门 allocation 的 correct 须含不符位置招标正确值。
+  预计算 spec 使造题难度下降：本口径测的是嵌入/引用纪律与
+  盲审查出率，不测造题模型自创雷能力，跨轮比较须注明。
+
+## round18 B/C/D（v1.21.0）
+
+- B 计数定额车道 `scripts/check_counts.py`：内部 count_sum/
+  multiply/ratio_claim/pct_sum + 招标对照 `--tender`
+  quota_exact/min/max、quota_min_parts、copies（正副本含中文
+  数词）、allocation 逐项、ratio_min、per_unit（每X配Y）。
+  72 雷 valid52 新脚本 44/52=84.6% vs 旧 13.5%（样本内调优
+  口径，下轮新鲜复验）；哨兵加 count-lane 两例。
+- C coverage 程序叙述：初判三问（主体动作/本项目特有/后果
+  与提交动作）+ 对抗同口径 + 护栏只收紧（逾期拒收/解密密封
+  份数/保证金/有效期/具体日期截止/实质合同形状永不降级）。
+  新鲜600：random400 剩余误报 30.7%→27.7% 配对-3.0pp
+  cluster CI 不含零，真误丢 9/360→1/360。
+- D 批次退化治理：degenerate_probe 批次普查等长守卫；
+  semantic_lane 缺条 missing-only 重试→拆批→单条，503 立停
+  永不重试且保留 partial+missing 清单 exit3，空/短/parse
+  可拆批（与 503 严格分型），调用预算防烧池。合成缺条率
+  10.42%→0.022%（仿真假设），调用 +29%。借 2 号 F182/F183
+  纪律「裁决失败保原答」。
