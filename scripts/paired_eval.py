@@ -16,6 +16,14 @@ chi-square, and same-error accounting: both_miss (同错) count and
 rate over n, error-set Jaccard overlap, both_hit (同对) and raw
 agreement. Gain pp alone hides whether the two arms fail on the
 same mines (同错率高 = 增益无新信息) or on different ones.
+Round21 (借鉴 W02 F191 有害翻转警示线+分亚型披露）: harmful-flip
+rate (harmful/n) is reported against a pre-registered alert line
+(input "harmful_alert_rate", default 0.05 as in F191); exceeding it
+prints 警示 and the run must not be reported as a clean gain even
+when the merged gain is significant. Mines carrying "group"/
+"subtype" also get a per-group paired breakdown, so a reversed
+subgroup (F191 A4 -5.0pp inside merged +39.2pp) cannot hide inside
+the merged number. Groups are disclosure only, never re-weighted.
 Input JSON: {"mines":[{"id":"M1","file":"A","bare":true,
 "enhanced":false},...]}
 or two hit-id lists: {"all":[...],"bare":[...],"enhanced":[...]}
@@ -154,6 +162,28 @@ def main() -> int:
           f"both_hit={st['both_hit_count']}/{n} "
           f"agreement={st['agreement_rate']:.1%}")
     print(f"both_miss_ids={st['both_miss_ids']}")
+    # round21 F191 harmful-flip alert line + subgroup disclosure
+    alert = d.get("harmful_alert_rate", 0.05)
+    hrate = len(harmful) / n
+    print(f"harmful_flip_rate={len(harmful)}/{n} ({hrate:.1%}) "
+          f"alert_line={alert:.1%}"
+          + (" 警示:有害翻转率超预注册警示线,不得报干净增益"
+             if hrate > alert else ""))
+    if "mines" in d:
+        groups = {}
+        for m in d["mines"]:
+            g = m.get("group") or m.get("subtype")
+            if g:
+                groups.setdefault(g, []).append(m)
+        for g in sorted(groups):
+            gm = groups[g]
+            gb = sum(m["bare"] for m in gm)
+            ge = sum(m["enhanced"] for m in gm)
+            gh = [m["id"] for m in gm if m["bare"] and not m["enhanced"]]
+            print(f"group {g}: n={len(gm)} bare={gb}/{len(gm)} "
+                  f"enhanced={ge}/{len(gm)} "
+                  f"gain={(ge-gb)/len(gm)*100:+.1f}pp "
+                  f"harmful={gh} ({len(gh)/len(gm):.1%})")
     return 0
 
 

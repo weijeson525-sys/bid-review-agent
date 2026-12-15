@@ -28,6 +28,14 @@ Safety (redline first, F181 zero-harm gate borrowed from W02):
   5. Only P0a hits （废标判决/资格门槛/实质性标记） are adjudicated by
      default -- those are the per-hit-clearing burden. --all widens.
 
+Round21 contract-execution special: judge prompts define 合同乙方
+实质义务 as true hits (only pure boilerplate 份数/生效/未尽事宜/
+附件效力/送达/指针行 is 合同执行误报）, guard vetoes on the shared
+contract shape families in check_coverage.CONTRACT_SHAPES (summary
+declarations cannot clear them there either), and apply_verdicts
+reports a guard-exercise census by shape family (W02 F190/F191 D7
+行使监控： zero-exercise family = unproven, not effective).
+
 Sending hit lines+context to the pool is out-of-machine processing:
 same explicit-consent rule as semantic_lane (see SKILL.md 铁律).
 Pool input <20k tokens/batch, concurrency is the caller's job (<=3),
@@ -50,6 +58,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from pool_call import chat, PoolRateLimit, PoolError  # noqa: E402
 import scan_keywords as sk  # noqa: E402
+import check_coverage as cc  # noqa: E402
 
 P0A = {"废标判决", "资格门槛", "实质性标记"}
 SEMANTIC_CATEGORY = "语义降级"
@@ -58,9 +67,9 @@ FALSE_TYPES = {"政策背景", "名单碎行", "定义说明", "标题目录", "
 
 SYSTEM = """你是审标覆盖护栏报警的语义判定员。下面是招标文件撒网扫描命中行（类别多为废标判决/资格门槛/实质性标记），覆盖护栏要求逐条处置，你判断每条是真命中还是误报，并结合前后行上下文。
 
-真命中：该行含投标人须逐条核对的资格条件/废标无效后果/★▲实质性要求/证明材料义务/承诺声明义务/期限金额门槛，漏处置可能漏红线。包括：失信名单的资格后果句（未被列入…不得参加）、业绩/资质的具体门槛、▲参数后的证明材料要求、联合体/分包的禁止或限制、承诺函声明函的实质承诺内容、无效情形枚举项本身。
+真命中：该行含投标人须逐条核对的资格条件/废标无效后果/★▲实质性要求/证明材料义务/承诺声明义务/期限金额门槛/合同乙方实质义务，漏处置可能漏红线。包括：失信名单的资格后果句（未被列入…不得参加）、业绩/资质的具体门槛、▲参数后的证明材料要求、联合体/分包的禁止或限制、承诺函声明函的实质承诺内容、无效情形枚举项本身、合同章乙方（承包人/供应商/中标人）的付款履约违约验收质保义务与后果。
 
-误报：该行只是政策背景套话、失信名单名称碎行（仅名单名续行、无资格后果）、★定义与填写说明（偏离表/开标一览表本身是投标文件组成，判真命中）、标题目录标签、表单填空残留（字段名罗列）、程序叙述、评分描述（打分档位本身，材料义务在别处）、合同执行套话、背景信息。汇总交代即可，无逐条处置价值。
+误报：该行只是政策背景套话、失信名单名称碎行（仅名单名续行、无资格后果）、★定义与填写说明（偏离表/开标一览表本身是投标文件组成，判真命中）、标题目录标签、表单填空残留（字段名罗列）、程序叙述、评分描述（打分档位本身，材料义务在别处）、合同纯套话（见下合同专项的窄定义）、背景信息。汇总交代即可，无逐条处置价值。
 
 程序叙述专项判别（round18，剩余误报最大类，与真义务同形，逐行过三问）：
 1. 主体与动作：采购人/代理/评审/专家在做什么（组织开标唱标、抽取专家、发通知公告、公布结果、发中标通知、安排答疑踏勘），或法定通用流程复述（质疑投诉办法与制作说明、澄清补正程序、不可抗力/合同变更通用通知程序）——判误报程序叙述。即使文中写供应商应提交质疑函/投诉书/澄清材料，只要是条件性救济或通用流程、不决定本项目投标文件内容/资格/报价，仍判误报，不要因出现"供应商应提交"就判真命中。
@@ -79,7 +88,12 @@ SYSTEM = """你是审标覆盖护栏报警的语义判定员。下面是招标�
 2. 字段名≠义务：字段名含联合体/分包/资质/业绩/控股/签字/盖章/质疑等红线词，不自动构成真命中；只有字段标签或空白位、无具体门槛金额日期后果的，判误报表单残留，不要因红线词判真。例：资质类别和等级：____；联合体成员名称：（盖单位章）；拟分包的工程项目/主要工程内容/预计造价（万元）表头；预付款扣回方式详见 / ；质疑供应商：/地址：邮编：——均误报表单残留。
 3. 实质内容例外判真命中：行内已填具体数值/门槛/日期、成句承诺声明的实质内容（本公司郑重声明…服务全部由…承接、我公司不存在…情形的成句声明）、明确材料提交义务、无效废标后果、决定投标文件组成的材料清单项。开标一览表/偏离表本身是投标文件组成，判真命中（与上文一致）。填写方法说明（注：…标注为√…勾选通过）判误报表单残留，但被说明的成句声明本身判真命中。
 
-判定纪律（红线优先）：拿不准一律判真命中。只有明确属于误报形态才判误报。同一行既有背景又有具体义务/门槛/后果的，判真命中。程序叙述三问任一指向本项目特有参数/后果/提交动作即真命中；表单三问任一指向已填数值/成句承诺/材料义务/后果即真命中。
+合同执行专项判别（round21，round20 真误丢 14/15 为合同乙方义务被读作执行套话，逐行过两问）：
+1. 是否乙方实质义务/后果：合同章/专用条款/须知中乙方（承包人/供应商/中标人/投标人）承担的付款节点比例与质保金、工期延误与质量违约金/违约责任、验收标准与不合格整改拒收换货及费用损失承担、履约检查考核与配合、转让分包限制与连带责任、安全事故责任、解除合同条件与赔偿、联合体共同签订合同、违约后授予第二中标候选人/追究违约、定期提交服务报告/进场计划等履约提交义务、保证金不予退还情形、必须保证安全质量的实质要求——一律判真命中。即使义务发生在签约后的履行阶段、即使写成甲方有权解除/拒收/追究（后果落在乙方），仍须逐条处置（与报价承诺直接相关），不得以"合同执行阶段/非投标阶段/中标后安排"为由判误报。分包商须配合/承担责任、否决所有投标的枚举项本身同判真命中。
+2. 是否合同纯套话：只有无具体义务数值后果的通用条文才判误报合同执行——合同份数与生效方式（本合同一式X份/自签字盖章之日起生效）、未尽事宜协商解决、附件与正文同等效力/合同文件解释顺序、通知送达方式、仅"按合同约定执行/详见合同"的指针行（本行无实质内容）、合同模板标题与甲乙方名称填空位。套话行同行带具体比例金额期限/乙方义务/违约后果的，判真命中。
+例：未经甲方同意分包甲方有权解除合同并追究违约责任=真命中；验收不合格由供应商整改并承担费用=真命中；乙方定期提交服务报告甲方定期验收=真命中；本合同一式四份甲乙双方各执两份=误报合同执行；未尽事宜双方协商解决=误报合同执行。
+
+判定纪律（红线优先）：拿不准一律判真命中。只有明确属于误报形态才判误报。同一行既有背景又有具体义务/门槛/后果的，判真命中。程序叙述三问任一指向本项目特有参数/后果/提交动作即真命中；表单三问任一指向已填数值/成句承诺/材料义务/后果即真命中；合同两问指向乙方实质义务/后果即真命中。
 
 只输出JSON数组，每条 {"id":"...","label":"真命中或误报","type":"真命中或误报类型","reason":"一句话依据"}。误报type从选：政策背景/名单碎行/定义说明/标题目录/表单残留/程序叙述/评分描述/合同执行/背景信息/其他误报。真命中type写"真命中"。不许漏条、不许合并、不许解释性文字。"""
 
@@ -91,6 +105,18 @@ def _categories(h):
 def guard_keep(h):
     """Deterministic never-downgrade guard, model verdict aside."""
     text = h.get("text", "")
+    # round21 contract-execution shapes (shared table in
+    # check_coverage, summary declarations cannot clear them either):
+    # checked FIRST, before the pointer/negation narrow exception, so
+    # 详见合同+违约责任 cannot slip through as a pointer line. Pure
+    # blank form fields （违约责任：____ / 预付款扣回方式详见 /) carry
+    # no substance and do not trigger it.
+    # blank-field/title/pointer/negation exceptions are segment-
+    # scoped inside contract_shape_name (Astra F09/F10): a blank
+    # field must not exempt a substantive obligation on the same
+    # line, so no whole-line blank skip here.
+    if cc.contract_shape_name(text):
+        return True
     # round20 procedural-narration governance: pointer lines （详见前附表/
     # 公告/第X条） and negation-exclusion lines （不作为无效/不导致无效）
     # are the largest remaining false-alarm shapes; judges downgrade
@@ -234,6 +260,7 @@ VERIFY_SYSTEM = """你是审标覆盖护栏的对抗复核员。另一判定员�
 表单残留复核口径（round19-B，与初判同口径，勿用更严的旧口径否决）：字段名罗列/表头行/空白填空位（下划线/斜线/括号占位）/模板标题/勾选标注与填写方法说明，即使字段名含联合体/分包/资质/业绩/控股/签字盖章/质疑等红线词，只要本行无具体门槛金额日期后果、无成句承诺内容、无明确材料提交义务，就同意误报（表单残留），不要仅因红线词或签章字样否决。反之，行内已填具体数值门槛、成句承诺声明实质内容、材料提交义务、无效废标后果、开标一览表/偏离表组成的，必须判真命中否决降级。
 程序叙述复核口径（round18，与初判同口径，勿用更严的旧口径否决）：法定通用流程复述（质疑投诉办法与制作说明、澄清补正程序、开标唱标评审组织、专家抽取、代理通知公告、答疑踏勘安排、结果公告与中标通知发放、不可抗力/合同变更通用通知）即使写供应商应提交质疑函/投诉书/澄清材料，只要是条件性救济或通用流程、不决定本项目投标文件内容/资格/报价、且无本项目特有日期金额份数参数与逾期拒收/无效后果，就同意误报（程序叙述），不要仅因出现供应商动作或材料字样否决。反之，行内含本项目具体日期时刻/金额/份数/期限、逾期拒收或无效后果、密封签章解密递交保证金到账投标有效期等提交动作门槛的，必须判真命中否决降级。
 程序叙述剩余治理复核口径（round20，与初判同口径）：指针/引用行（详见前附表/公告/第X条/附件、是否接受联合体见前附表、资格要求详见公告）本行无具体数值门槛/后果枚举/材料义务的，同意误报（程序叙述），不要因指针指向红线内容否决；否定/排除式（不作为无效投标条件/不作为废标项/不导致投标无效/不得认定[^。；]{0,10}重大偏差）同意误报，不要因含无效废标字样否决；评审组织处理流程（评委会组织保密表决、信用查询渠道、异常低价审查、结果公示、重新招标、磋商最后报价通用程序）与法定通用参数（质疑投诉期限、澄清不少于半小时）同意误报。反之行内已填具体数值门槛、成句承诺声明、明确材料提交义务、正面无效废标后果、无效情形枚举项本身、明确不接受联合体/不得分包的，必须判真命中否决降级。
+合同执行复核口径（round21，与初判同口径）：合同乙方（承包人/供应商/中标人）实质义务与后果——付款质保、违约金/违约责任、验收不合格整改拒收换货费用承担、履约检查配合、转让分包限制与连带责任、安全事故责任、解除合同与赔偿、共同签订合同、授予第二中标候选人、提交服务报告/进场计划、保证金不予退还、必须保证安全质量——即使发生在签约后履行阶段、即使写成甲方有权解除/拒收/追究，也必须判真命中否决降级，不得以"合同执行阶段/非投标阶段"同意降级。只有合同纯套话（份数/生效方式/未尽事宜协商/附件效力与解释顺序/送达方式/详见合同指针行/模板标题填空位，且无具体义务数值后果）才同意误报（合同执行）。
 只输出JSON数组 {"id":"...","label":"真命中或误报","type":"...","reason":"一句话"}，不许漏条。"""
 
 
@@ -293,6 +320,14 @@ def apply_verdicts(hits, verdicts, verify=None):
             h["semantic_label"] = "真命中"
             h["semantic_reason"] += "（确定性护栏命中，模型误报判定被否决）"
             stats["kept_guard_veto"] += 1
+            # round21 guard-exercise census (borrowed from W02
+            # F190/F191 D7 降级行使监控）: count vetoes by contract
+            # shape family; a family with zero exercises is
+            # unproven, not effective -- report, never claim.
+            shape = cc.contract_shape_name(h.get("text", "")) \
+                or "other_guard"
+            h["guard_shape"] = shape
+            stats["guard_veto:" + shape] += 1
         else:
             h["downgraded_from"] = _categories(h)
             h["downgrade_reason"] = "语义判定:%s" % typ
@@ -368,7 +403,20 @@ def main():
             print("POOL_ERROR: %s" % e, file=sys.stderr)
             return 2
     stats = apply_verdicts(targets, verdicts, verify=verify)
+    # round21 census, second ledger: first-judge 误报 verdicts the
+    # guard blocked before verify (apply_verdicts only sees the ones
+    # both judges downgraded). Fresh-sample run had prompt layer
+    # absorb contract lines at first judge, so the veto ledger alone
+    # read zero -- blocked-candidate count is the exercise evidence.
+    blocked = Counter()
+    for h in targets:
+        v = verdicts.get(h["id"]) or {}
+        if v.get("label") == "误报" and v.get("type") in FALSE_TYPES \
+                and guard_keep(h):
+            blocked[cc.contract_shape_name(h.get("text", ""))
+                    or "other_guard"] += 1
     summary = {"targets": len(targets), "stats": dict(stats),
+               "guard_blocked_candidates": dict(blocked),
                "usage": usages}
     out = {"source": a.hits, "total": len(hits),
            "semantic_summary": summary, "hits": hits}

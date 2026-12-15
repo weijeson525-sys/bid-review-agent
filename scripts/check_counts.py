@@ -462,7 +462,7 @@ def extract_requirements(tender_sents):
 
 
 # ---- round20 ratio_min / per_unit helpers ----
-PCT = r"(?:(\d+(?:\.\d+)?)\s*%|百分之([一二两三四五六七八九十百]{1,5}))"
+PCT = r"(?:(\d+(?:\.\d+)?)\s*%|百分之([一二两三四五六七八九十百]{1,5}|\d+(?:\.\d+)?))"  # round21: 百分之40 arabic
 MINW = r"(?:不得低于|不低于|不得少于|不少于|不得小于|不小于|至少为|至少|最低为|最低|须达到|应达到|达到|≥|>=)"
 TOTAL_RE = re.compile(
     r"(?:总人数|人员总数|团队总人数|拟派总人数|全体人员|团队人数|"
@@ -476,6 +476,8 @@ def _pct(m, g1, g2):
     tok = m.group(g2)
     if tok is None:
         return None
+    if re.fullmatch(r"\d+(?:\.\d+)?", tok):
+        return float(tok)
     if tok == "百":
         return 100.0
     v = num(tok.replace("百", "十")) if "百" not in tok else None
@@ -493,32 +495,60 @@ def _norm_subject(raw):
 
 def subject_variants(lab):
     out = []
-    for cand in (lab, re.sub(r"^(?:具有|持有|具备|拥有)", "", lab),
-                 re.sub(r"^.*?(?:具有|持有|具备)", "", lab)):
+    cands = [lab]
+    # round21: 施工管理人员中注册建造师 / 派人员中高级职称 -> tail after 中
+    if "中" in lab:
+        cands.append(lab.rsplit("中", 1)[-1])
+    if "占" in lab:
+        cands.append(lab.split("占", 1)[0])
+    for base in list(cands):
+        cands += [re.sub(r"^(?:具有|持有|具备|拥有)", "", base),
+                  re.sub(r"^.*?(?:具有|持有|具备)", "", base),
+                  re.sub(r"^(?:拟派|派|拟|本项目|项目|全体|服务|施工|现场)+",
+                         "", base)]
+    for cand in cands:
         cand = cand.strip()
         if len(cand) >= 2 and cand not in out and \
-                not re.search(r"总人数|总数|团队|全体|比例|占比", cand):
+                not re.search(r"总人数|总数|团队|全体|比例|占比|分母", cand):
             out.append(cand)
     # attribute tail: 高级职称/中级以上职称/注册建造师资格 etc.
     m = re.search(r"([\u4e00-\u9fff]{2,8}(?:职称|资格|证书|学历|学位|"
                   r"经验|年限|专业|工程师|建造师|会计师|审计师))$", lab)
     if m and m.group(1) not in out:
         out.append(m.group(1))
+    # known attribute cores anywhere in a long subject
+    for core in re.findall(
+            r"(?:高级|中级|初级)?(?:职称|工程师)|注册[\u4e00-\u9fff]{2,4}师|"
+            r"(?:硕士|本科|博士)以上学历|专职安全员|持证上岗", lab):
+        if core not in out:
+            out.append(core)
     return out
 
 
 def extract_ratio_reqs(tender_sents):
     reqs, seen = [], set()
 
-    def add(raw_subj, pct, ev):
+    def add(raw_subj, pct, ev, denom=""):
         lab = _norm_subject(raw_subj)
+        # round21: X占<分母>总 captured whole -> split subject/denominator
+        if "占" in lab:
+            left, right = lab.split("占", 1)
+            if len(left) >= 2:
+                denom = denom or re.sub(r"(?:总人数|总数|总|的)$", "", right)
+                lab = left
+        if "中" in lab and len(lab.rsplit("中", 1)[-1]) >= 2:
+            denom = denom or lab.rsplit("中", 1)[0]
+        lab = re.sub(r"(?:人员|人数)$", "", lab) if len(lab) > 4 else lab
+        denom = re.sub(r"(?:总人数|总数|总|的|队伍)$", "", (denom or "").strip())
+        if denom in ("分母", "全体", "") or "分母" in denom:
+            denom = ""
         if pct is None or not (0 < pct <= 100) or len(lab) < 2:
             return
         if re.search(r"总人数|总数|合计|投标报价|预算|金额|价格|得分|分值", lab):
             return
         if (lab, pct) not in seen:
             seen.add((lab, pct))
-            reqs.append((lab, pct, ev))
+            reqs.append((lab, pct, ev, denom))
 
     for s, _loc in tender_sents:
         # X占比/比例/份额 + min-word + P%
@@ -534,23 +564,25 @@ def extract_ratio_reqs(tender_sents):
             seg = s[m.start():m.end()]
             if re.search(r"至少|不低于|不得低于|不少于|不得少于|不小于|"
                          r"不得小于|最低|达到|≥", seg):
-                add(m.group(1), _pct(m, 2, 3), s)
+                dm = re.search(r"占(?:至少)?([\u4e00-\u9fff]{2,14}?)(?:的比例|比例|总人数|的|\d|百分之|至少|不低于|不得)", seg)
+                add(m.group(1), _pct(m, 2, 3), s,
+                    denom=dm.group(1) if dm else "")
         # X占P%以上
         for m in re.finditer(r"([\u4e00-\u9fff]{2,24}?)(?:人员|人数|者)?"
                              r"占[^，。；%]{0,12}?" + PCT + r"\s*以上", s):
             add(m.group(1), _pct(m, 2, 3), s)
         # 至少P%的<分母>应/须具有X
         for m in re.finditer(r"至少\s*" + PCT +
-                             r"\s*的?[\u4e00-\u9fff]{0,12}?"
+                             r"\s*的?([\u4e00-\u9fff]{0,12}?)"
                              r"(?:应|须|必须)(?:具有|持有|具备|为|是)"
                              r"([\u4e00-\u9fff]{2,14})", s):
-            add(m.group(3), _pct(m, 1, 2), s)
+            add(m.group(4), _pct(m, 1, 2), s, denom=m.group(3))
         # X与<分母>之比 + min-word + P% or 0.x
         for m in re.finditer(r"([\u4e00-\u9fff]{2,20}?)(?:人数)?与"
-                             r"[^，。；]{0,10}?之比(?:须|应)?" + MINW +
+                             r"([^，。；]{0,12}?)之比(?:须|应)?" + MINW +
                              r"\s*(?:(\d+(?:\.\d+)?)\s*%|(0\.\d+))", s):
-            pct = float(m.group(2)) if m.group(2) else float(m.group(3)) * 100
-            add(m.group(1), pct, s)
+            pct = float(m.group(3)) if m.group(3) else float(m.group(4)) * 100
+            add(m.group(1), pct, s, denom=m.group(2))
     return reqs
 
 
@@ -579,7 +611,7 @@ def extract_per_unit_reqs(tender_sents):
     reqs, seen = [], set()
 
     def add(per_base, base_word, per_qty, unit_b, role, ev):
-        base_word = re.sub(r"^(?:个|台|套|间|张|辆|处|座)", "", base_word or "")
+        base_word = re.sub(r"^(?:个|台|套|间|张|辆|处|座|名|人)", "", base_word or "")
         base_word = re.sub(r"(?:应|须|至少)$", "", base_word).strip()
         role = clean_label(role or "")
         role = re.sub(r"^(?:专职|兼职)?(.*?)(?:，|。|；).*$", r"\1", role)
@@ -596,17 +628,19 @@ def extract_per_unit_reqs(tender_sents):
     for s, _loc in tender_sents:
         # 每X<基数>配Y<角色> (X numeric, incl. 每20张床位/每500平方米)
         for m in re.finditer(
-                r"每\s*" + NUM + r"\s*" + _BASE_UNIT +
+                r"每\s*(?:个)?" + NUM + r"\s*" + _BASE_UNIT +
                 r"([\u4e00-\u9fff]{1,8}?)" + _PER_VERB + r"\s*" +
                 NUM + r"\s*(人|名|台|套|组|件|辆)([\u4e00-\u9fff]{2,14})", s):
             base = m.group(2)
-            if not base and re.search(r"平方米|平米|亩", s[m.start():m.end()]):
+            # 每个400平方米至少配备: unit eats 平方米, base captures 至少
+            if (not base or base in ("至少", "应", "须", "必须")) and \
+                    re.search(r"平方米|平米|亩", s[m.start():m.end()]):
                 base = re.search(r"(平方米|平米|亩)", s[m.start():m.end()]).group(1)
             add(num(m.group(1)), base, num(m.group(3)), m.group(4),
                 m.group(5), s)
         # 每<基数>配Y<角色> (X=1: 每展厅/每台设备/每个窗口)
         for m in re.finditer(
-                r"每\s*(?:个|台|套|间|辆|处|座)?"
+                r"每\s*(?:个|台|套|间|辆|处|座|名|人)?"
                 r"([\u4e00-\u9fff]{2,8}?)" + _PER_VERB + r"\s*" +
                 NUM + r"\s*(人|名|台|套|组|件|辆)([\u4e00-\u9fff]{2,14})", s):
             if re.search(r"每\s*\d|每\s*[一二两三四五六七八九十]", s[m.start():m.start() + 4]):
@@ -670,30 +704,81 @@ def find_base_total(base_word, per_base, tender_text, bid_text):
 
 
 def role_counts_in(role, unit_b, bid_text, bid_sents, bid_counts):
-    vals = bid_values_for(role, unit_b, bid_counts)
+    # round21 strict: fuzzy bid_values_for let 管理员 inherit a 45-person
+    # team total and suppress a real per_unit alarm. Only exact/suffix
+    # label matches, never total/team labels, sentence-scoped counts.
+    vals = []
     cores = [role, re.sub(r"^(?:专职|兼职)", "", role),
              re.sub(r"(?:服务人员|人员|员|师|工)$", "", role)]
-    cores = [c for c in dict.fromkeys(cores) if len(c) >= 2]
+    # generic stripped cores （管理员->管理） match 管理人员 totals: drop
+    cores = [c for c in dict.fromkeys(cores) if len(c) >= 2
+             and c not in ("管理", "技术", "服务", "工作", "项目", "人员")]
+    for lab, v, u in bid_counts:
+        if u not in (unit_b, "名", "人") or not lab:
+            continue
+        if re.search(r"总人数|总数|队伍|团队|全体|合计", lab):
+            continue
+        if any(lab == c or lab.endswith(c) or
+               (len(lab) >= 3 and c.endswith(lab)) for c in cores):
+            vals.append(v)
     for core in cores:
-        vals += [v for lab, v, u in bid_counts
-                 if u in (unit_b, "名", "人") and core in lab]
-        # 配置N名<角色> / N名<角色> (count before label)
-        for m in re.finditer(r"(\d+)\s*(?:人|名|台|套|组|件|辆)"
-                             r"[^，。；\d]{0,6}?" + re.escape(core), bid_text):
-            vals.append(int(m.group(1)))
-        # <角色>共N人 / <角色>：N人
-        for m in re.finditer(re.escape(core) +
-                             r"[^，。；\d]{0,8}(\d+)\s*(?:人|名|台|套|组|件|辆)",
-                             bid_text):
-            if not re.search(r"每|不少于|不低于|至少",
-                             bid_text[max(0, m.start() - 6):m.end()]):
+        for bs, _loc in bid_sents:
+            if core not in bs:
+                continue
+            for m in re.finditer(r"(\d+)\s*(?:人|名|台|套|组|件|辆)"
+                                 r"[^，。；\n\d]{0,4}?" + re.escape(core), bs):
                 vals.append(int(m.group(1)))
-        # table row |角色|N|
-        for m in re.finditer(r"\|[^\n|]*" + re.escape(core) +
-                             r"[^\n|]*\|\s*(\d+)\s*(?:人|名|台|套)?\s*\|",
-                             bid_text):
-            vals.append(int(m.group(1)))
+            for m in re.finditer(re.escape(core) +
+                                 r"[^，。；\n\d]{0,6}(\d+)\s*(?:人|名|台|套|组|件|辆)",
+                                 bs):
+                gap = bs[m.start():m.end()]
+                if not re.search(r"每|不少于|不低于|至少|总人数|队伍|团队", gap):
+                    vals.append(int(m.group(1)))
+            for m in re.finditer(r"\|[^\n|]*" + re.escape(core) +
+                                 r"[^\n|]*\|\s*(\d+)\s*(?:人|名|台|套)?\s*\|", bs):
+                vals.append(int(m.group(1)))
     return vals
+
+
+def _total_candidates(bid_sents, denom):
+    """[(sent_idx, value, sent, denom_match)] denominator totals.
+    round21: totals hide as 由45人组成的X队伍 / X共30人 / 拟投入X36人 /
+    现场管理人员24人, none in old TOTAL_RE vocabulary."""
+    out = []
+    denom_words = [denom] if denom else []
+    generic = ["总人数", "人员总数", "全体人员", "拟派人员", "项目团队",
+               "服务团队", "研发团队", "审计团队", "施工管理人员",
+               "现场管理人员", "技术人员", "项目组", "团队"]
+    for idx, (bs, _loc) in enumerate(bid_sents):
+        vals = set()
+        for m in TOTAL_RE.finditer(bs):
+            if num(m.group(1)) is not None:
+                vals.add(num(m.group(1)))
+        for pat in (r"由\s*(\d+)\s*[人名](?:组成|构成)",
+                    r"(\d+)\s*[人名]组成的",
+                    r"(?:共|合计|总计|共计)\s*(\d+)\s*[人名]",
+                    r"总人数(?:为|是|：|:)?\s*(\d+)\s*[人名]"):
+            for m in re.finditer(pat, bs):
+                vals.add(int(m.group(1)))
+        words = denom_words + [w for w in generic if w in bs]
+        for w in words:
+            if w not in bs:
+                continue
+            for m in re.finditer(re.escape(w) +
+                                 r"[^，。；\d]{0,8}?(\d+)\s*[人名]", bs):
+                # skip requirement restatements / part counts after 其中
+                pre = bs[max(0, m.start() - 6):m.start()]
+                if re.search(r"其中|占比|比例|不低于|至少", pre):
+                    continue
+                vals.add(int(m.group(1)))
+            for m in re.finditer(r"(?:拟投入|投入|计划配置|配置|安排|拟配置|组建|建立)"
+                                 r"[^，。；\d]{0,10}?" + re.escape(w) +
+                                 r"[^，。；\d]{0,4}?(\d+)\s*[人名]", bs):
+                vals.add(int(m.group(1)))
+        for v in vals:
+            if v and v > 1:
+                out.append((idx, v, bs, bool(denom and denom in bs)))
+    return out
 
 
 def lane_tender(tender_text, bid_text, bid_sents, al):
@@ -768,24 +853,20 @@ def lane_tender(tender_text, bid_text, bid_sents, al):
     # round19 新鲜复验 0/6 主因: 招标主语长句(拟派人员中具有高级职称者)
     # 与标书短主语(具有高级职称者8人)对不上 -> 主语归一+变体匹配;
     # 分子分母同句配对优先, 跨句仅在分子/分母各唯一时判(防误报拼凑).
-    for lab, min_pct, ev in extract_ratio_reqs(tender_sents):
+    for lab, min_pct, ev, denom in extract_ratio_reqs(tender_sents):
         variants = subject_variants(lab)
         if not variants:
             continue
         flagged = False
-        part_vals, total_vals = [], []
+        # claimed-pct lane (skip restated requirement 不低于P%)
         for bs, bloc in bid_sents:
             if not any(v in bs for v in variants):
-                # total-only sentences still feed cross-sentence pairing
-                tm = TOTAL_RE.search(bs)
-                if tm and num(tm.group(1)) is not None:
-                    total_vals.append(num(tm.group(1)))
                 continue
-            # claimed pct in bid (skip restated requirement 不低于P%)
             for pm in re.finditer(r"(?:占比|比例|占[^，。；%]{0,14}?|为|达)"
                                   r"\s*(\d+(?:\.\d+)?)\s*%", bs):
                 pre = bs[max(0, pm.start() - 8):pm.start()]
-                if re.search(r"不低于|不得低于|不少于|至少|不小于", pre + bs[pm.start():pm.start() + 4]):
+                if re.search(r"不低于|不得低于|不少于|至少|不小于",
+                             pre + bs[pm.start():pm.start() + 4]):
                     continue
                 if float(pm.group(1)) < min_pct - 0.5 and not flagged:
                     al.flag("ratio_min",
@@ -795,33 +876,61 @@ def lane_tender(tender_text, bid_text, bid_sents, al):
                             f"@{bloc} 证据 {bs[:90]}",
                             key=("ratio_min", lab, min_pct, pm.group(1)))
                     flagged = True
-            parts = part_counts_in(bs, variants)
-            totals = [num(m.group(1)) for m in TOTAL_RE.finditer(bs)
-                      if num(m.group(1)) is not None]
-            part_vals += parts
-            total_vals += totals
-            for part in parts:
-                for total in totals:
-                    if 0 < part < total and \
-                            part / total * 100 < min_pct - 0.5 and not flagged:
-                        real = part / total * 100
-                        al.flag("ratio_min",
-                                f"计数复算[ratio_min] {lab}{part}人/总数"
-                                f"{total}人 复算占比{real:.1f}% < 招标要求不低于"
-                                f"{min_pct}% 差额{real-min_pct:.1f}个百分点 "
-                                f"@{bloc} 证据 {bs[:90]} 招标证据 {ev[:60]}",
-                                key=("ratio_min", lab, min_pct, part, total))
-                        flagged = True
-        if not flagged:
-            up, ut = sorted(set(part_vals)), sorted(set(total_vals))
-            if len(up) == 1 and len(ut) == 1 and 0 < up[0] < ut[0] and \
-                    up[0] / ut[0] * 100 < min_pct - 0.5:
-                real = up[0] / ut[0] * 100
-                al.flag("ratio_min",
-                        f"计数复算[ratio_min] {lab}{up[0]}人/总数{ut[0]}人 "
-                        f"复算占比{real:.1f}% < 招标要求不低于{min_pct}% "
-                        f"差额{real-min_pct:.1f}个百分点 招标证据 {ev[:60]}",
-                        key=("ratio_min", lab, min_pct, up[0], ut[0]))
+        if flagged:
+            continue
+        # round21 denominator-aware pairing: round20 fresh misses were
+        # cross-sentence part/total with many totals in the document
+        # (unique-global guard blocked) and totals outside TOTAL_RE
+        # vocabulary. Score pairings: same sentence > denominator-word
+        # total nearby > 其中-part right after its total > unique total.
+        # Flag only the best pairing; a satisfying total scoring within
+        # 15 of best makes it ambiguous -> no flag (anti-拼凑 guard).
+        parts = []
+        for idx, (bs, bloc) in enumerate(bid_sents):
+            if any(v in bs for v in variants):
+                for v in part_counts_in(bs, variants):
+                    parts.append((idx, v, bs, bloc))
+        totals = _total_candidates(bid_sents, denom)
+        uniq_totals = {t[1] for t in totals}
+        for pidx, part, pbs, bloc in parts:
+            scored = []
+            for tidx, total, tbs, dmatch in totals:
+                if not (0 < part < total):
+                    continue
+                dist = abs(tidx - pidx)
+                if dist == 0:
+                    score = 100
+                elif dmatch and dist <= 4:
+                    score = 85 - dist * 5
+                elif dist == 1 and re.search(r"其中|含|包括", pbs[:12]):
+                    score = 75
+                elif dist <= 2:
+                    score = 55 - dist * 5
+                elif len(uniq_totals) == 1:
+                    score = 30
+                else:
+                    continue
+                scored.append((score, total, tbs))
+            if not scored:
+                continue
+            scored.sort(reverse=True)
+            best_score, best_total, best_sent = scored[0]
+            real = part / best_total * 100
+            if real >= min_pct - 0.5:
+                continue
+            ambiguous = any(
+                sc >= best_score - 15 and part / tot * 100 >= min_pct - 0.5
+                for sc, tot, _ in scored[1:])
+            if ambiguous:
+                continue
+            al.flag("ratio_min",
+                    f"计数复算[ratio_min] {lab}{part}人/总数{best_total}人 "
+                    f"复算占比{real:.1f}% < 招标要求不低于{min_pct}% "
+                    f"差额{real-min_pct:.1f}个百分点 @{bloc} "
+                    f"证据 {pbs[:70]} 分母证据 {best_sent[:60]} "
+                    f"招标证据 {ev[:60]}",
+                    key=("ratio_min", lab, min_pct, part, best_total))
+            break
 
     # ---- per_unit (round20 扩展) ----
     # 句式: 每X<基数>配Y<角色> / 每台<设备>配N人 / 每<基数>配N人(X=1) /

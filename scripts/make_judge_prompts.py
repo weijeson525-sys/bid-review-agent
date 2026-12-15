@@ -35,7 +35,7 @@ def bigrams(s):
         re.findall(r"\d+(?:\.\d+)?%?", s))
 
 
-def top(query, items, k=3):
+def top(query, items, k=5):  # round21: top3 recall missed alarm-grade hits (D2M09 T79 P1 crowded out by P2 fragments)
     # round17: shared numbers are the strongest mine-matching signal
     # (quote alarms now name part values/recomputed totals); weight
     # them 5x so the naming alarm outranks generic bigram neighbours
