@@ -15,11 +15,18 @@ D 批次等长/缺条普查 (round18): a judged batch must return exactly the
   missing/extra/dup ids and non-dict items are degenerate batch
   output -- distinct from a pool 429/503 hard stop, which is a
   transport/rate signal and must never be split-retried.
+E 形态熔断 (round19, 借鉴 W02 复核路 token 熔断+退化重复 abort):
+  per-lane token cap + severe repetition abort. Shape anomalies
+  (形态异常: token 超限/复读循环) are recorded SEPARATELY from
+  content verdicts (内容判定): a shape abort never rewrites a
+  verdict to 未响应/矛盾, it only refuses the batch as degenerate
+  output for split-retry / explicit unresolved listing.
 Degenerate output must never be scored as a review result.
 Usage: degenerate_probe.py OUTPUT.txt [--expect-ids G01,G02,...]
+       [--token-cap N --completion-tokens N]
        exit 2 when degenerate. With --expect-ids, OUTPUT may be a
        JSON array of findings (or JSON with a findings list) and the
-       D census runs in addition to A/B/C on the raw text.
+       D census runs in addition to A/B/C/E on the raw text.
 """
 import json
 import re
@@ -65,6 +72,99 @@ def probe_text(text):
             flags.append(f"C closing等长守卫: 首行计数{first_c} "
                          f"末行计数{last_c} (首行冻结尾部, 须复核)")
     return flags
+
+
+# --- E: shape fuse (round19) -------------------------------------
+# Repetition is measured on substantive segments only: JSON keys /
+# punctuation-only lines repeat legitimately in a findings array and
+# must not trip the abort. A segment counts when, after stripping
+# JSON structural characters and clause ids, >=12 chars remain.
+_SEG_SPLIT = re.compile(r"[\n。；;]")
+_JSON_STRUCT = re.compile(r'[{}\[\]",:]|"(?:id|verdict|evidence|reason)"'
+                          r'|\b(?:G|T|C)\d{1,4}\b')
+
+
+def _substantive_segments(text):
+    segs = []
+    for part in _SEG_SPLIT.split(text or ""):
+        s = _JSON_STRUCT.sub("", part)
+        s = re.sub(r"\s+", "", s)
+        if len(s) >= 12:
+            segs.append(s)
+    return segs
+
+
+def repetition_stats(text):
+    """Duplicate-segment ratio over substantive segments.
+
+    Returns dict(segments, unique_segments, repetition_ratio).
+    ratio = 1 - unique/total (0 when no substantive segment)."""
+    segs = _substantive_segments(text)
+    if not segs:
+        return {"segments": 0, "unique_segments": 0,
+                "repetition_ratio": 0.0}
+    uniq = len(set(segs))
+    return {"segments": len(segs), "unique_segments": uniq,
+            "repetition_ratio": 1 - uniq / len(segs)}
+
+
+def findings_repetition(findings):
+    """Repetition over parsed findings' evidence+reason text.
+
+    Identical short boilerplate reasons across clauses are common
+    and legitimate; only long (>=24 chars) identical evidence+reason
+    bodies count toward the ratio."""
+    bodies = []
+    for f in findings or []:
+        if not isinstance(f, dict):
+            continue
+        body = re.sub(r"\s+", "", "%s|%s" % (f.get("evidence") or "",
+                                              f.get("reason") or ""))
+        if len(body) >= 24:
+            bodies.append(body)
+    if not bodies:
+        return {"segments": 0, "unique_segments": 0,
+                "repetition_ratio": 0.0}
+    uniq = len(set(bodies))
+    return {"segments": len(bodies), "unique_segments": uniq,
+            "repetition_ratio": 1 - uniq / len(bodies)}
+
+
+def shape_probe(text, completion_tokens=None, token_cap=None,
+                repeat_threshold=0.5, min_segments=10):
+    """E shape fuse: token cap + severe-repetition abort decision.
+
+    Shape only -- this function never looks at, or changes, any
+    content verdict. Returns a dict recorded verbatim in batch
+    audits / summary.shape_anomalies, separate from verdicts:
+      abort: True when the batch must be refused as degenerate
+             shape (split-retry / explicit unresolved), namely
+             completion_tokens > token_cap, or repetition_ratio
+             > repeat_threshold over >= min_segments substantive
+             segments (复读循环, not mere similarity).
+      flags: human-readable E flags; kind: machine kind or None.
+    completion_tokens=None (provider gave no usage) never trips
+    the token leg; the caller records estimated tokens separately.
+    """
+    rep = repetition_stats(text)
+    flags, kind = [], None
+    if token_cap is not None and completion_tokens is not None \
+            and completion_tokens > token_cap:
+        kind = "shape_token_cap"
+        flags.append("E lane token熔断: completion_tokens=%d "
+                     "> token_cap=%d (形态异常, 非内容判定)"
+                     % (completion_tokens, token_cap))
+    if rep["segments"] >= min_segments \
+            and rep["repetition_ratio"] > repeat_threshold:
+        kind = kind or "shape_repetition_abort"
+        flags.append("E 退化重复abort: 重复率%.0f%% (%d段/%d唯一) "
+                     "> 阈值%.0f%% (形态异常, 非内容判定)"
+                     % (rep["repetition_ratio"] * 100, rep["segments"],
+                        rep["unique_segments"], repeat_threshold * 100))
+    return {"category": "shape_anomaly", "abort": bool(flags),
+            "kind": kind, "flags": flags,
+            "completion_tokens": completion_tokens,
+            "token_cap": token_cap, **rep}
 
 
 def batch_census(raw_findings, expected_ids):
@@ -142,14 +242,22 @@ def batch_flags(census):
 def main() -> int:
     args = [a for a in sys.argv[1:] if not a.startswith("--")]
     expect = None
+    token_cap = completion_tokens = None
     for a in sys.argv[1:]:
         if a.startswith("--expect-ids="):
             expect = [x for x in a.split("=", 1)[1].split(",") if x]
+        elif a.startswith("--token-cap="):
+            token_cap = int(a.split("=", 1)[1])
+        elif a.startswith("--completion-tokens="):
+            completion_tokens = int(a.split("=", 1)[1])
     if not args:
         print(__doc__)
         return 2
     text = open(args[0], encoding="utf-8", errors="replace").read()
     flags = probe_text(text)
+    shape = shape_probe(text, completion_tokens=completion_tokens,
+                        token_cap=token_cap)
+    flags += shape["flags"]
     if expect is not None:
         try:
             obj = json.loads(text)
@@ -166,6 +274,12 @@ def main() -> int:
             flags += batch_flags(batch_census(findings, expect))
     for fl in flags:
         print("DEGENERATE", fl)
+    # Shape record printed separately from any content verdict.
+    print("shape_anomaly " + json.dumps(
+        {k: shape[k] for k in ("abort", "kind", "segments",
+                               "unique_segments", "repetition_ratio",
+                               "completion_tokens", "token_cap")},
+        ensure_ascii=False))
     print(f"degenerate_probe flags={len(flags)} chars={len(text.strip())}")
     return 2 if flags else 0
 

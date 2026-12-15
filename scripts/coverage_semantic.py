@@ -8,6 +8,12 @@ their ceiling -- remaining false alarms are 程序叙述/定义/表单 shapes
 that are textually identical to true hits. A semantic judge with the
 prev/next context window can separate them; deterministic rules cannot.
 
+定义（round19-B）：报警 ≠ 问题——报警只是命中行尚无处置交代，
+不是已确认缺陷/废标结论。剩余误报率 = 降级后保留报警中标注
+误报的占比（保留误报/保留报警），非全部命中分母、非假阳性率；
+须连同原始误报占比、降级数、真误丢、n/N、CI 一起报，富集层
+不混入 random 总体。降级 ≠ 删除，无汇总处置声明仍报警。
+
 Safety (redline first, F181 zero-harm gate borrowed from W02):
   1. Model must say 误报 AND name an allowed false-alarm type.
   2. Deterministic guard (scan_keywords._downgrade_guard shapes:
@@ -62,7 +68,12 @@ SYSTEM = """你是审标覆盖护栏报警的语义判定员。下面是招标�
 3. 后果与提交动作：同一行含逾期拒收/投标无效后果，或密封、签章、解密、递交、保证金到账、投标有效期等投标提交动作与门槛的，判真命中；仅叙述流程顺序、时间安排由谁公布、程序环节名称的，判误报。
 例：质疑函制作说明/质疑期限自…起计算/投诉书应包括下列内容=误报程序叙述；投标截止2026年X月X日9时逾期拒收=真命中；代理机构将澄清内容通知所有投标人=误报程序叙述；投标文件密封正本1份副本4份=真命中。
 
-判定纪律（红线优先）：拿不准一律判真命中。只有明确属于误报形态才判误报。同一行既有背景又有具体义务/门槛/后果的，判真命中。程序叙述三问任一指向本项目特有参数/后果/提交动作即真命中。
+表单/表格残留专项判别（round19-B，剩余误报第二大类，逐行过三问）：
+1. 形态：本行是否只是表单/表格模板的字段名罗列、表头行、空白填空位（下划线/斜线/长空格/括号占位如（单位名称）（项目名称））、模板标题、勾选标注或填写方法说明（标注√/×、在相应列填写、详见/、备注栏）——是则倾向误报表单残留。
+2. 字段名≠义务：字段名含联合体/分包/资质/业绩/控股/签字/盖章/质疑等红线词，不自动构成真命中；只有字段标签或空白位、无具体门槛金额日期后果的，判误报表单残留，不要因红线词判真。例：资质类别和等级：____；联合体成员名称：（盖单位章）；拟分包的工程项目/主要工程内容/预计造价（万元）表头；预付款扣回方式详见 / ；质疑供应商：/地址：邮编：——均误报表单残留。
+3. 实质内容例外判真命中：行内已填具体数值/门槛/日期、成句承诺声明的实质内容（本公司郑重声明…服务全部由…承接、我公司不存在…情形的成句声明）、明确材料提交义务、无效废标后果、决定投标文件组成的材料清单项。开标一览表/偏离表本身是投标文件组成，判真命中（与上文一致）。填写方法说明（注：…标注为√…勾选通过）判误报表单残留，但被说明的成句声明本身判真命中。
+
+判定纪律（红线优先）：拿不准一律判真命中。只有明确属于误报形态才判误报。同一行既有背景又有具体义务/门槛/后果的，判真命中。程序叙述三问任一指向本项目特有参数/后果/提交动作即真命中；表单三问任一指向已填数值/成句承诺/材料义务/后果即真命中。
 
 只输出JSON数组，每条 {"id":"...","label":"真命中或误报","type":"真命中或误报类型","reason":"一句话依据"}。误报type从选：政策背景/名单碎行/定义说明/标题目录/表单残留/程序叙述/评分描述/合同执行/背景信息/其他误报。真命中type写"真命中"。不许漏条、不许合并、不许解释性文字。"""
 
@@ -77,7 +88,13 @@ def guard_keep(h):
     # round17 dual-judge residual losses (3/239): signature duties,
     # invalid-bid consequence lines naming the bidder, and bare
     # fragments too short to judge (context may carry the duty)
-    if len(text.strip()) <= 8:
+    # round19-B narrow exception: a short pure field-label / template
+    # title （质疑供应商：/投诉书范本） is form residue, not an
+    # unjudgeable fragment -- unless it carries a duty/consequence word.
+    _short_label = re.search(r"[:：]\s*$|范本\s*$|格式\s*$", text.strip()) \
+        and not re.search(r"不得|须|必须|无效|废标|禁止|承诺|声明|保证金|截止|★|▲",
+                          text)
+    if len(text.strip()) <= 8 and not _short_label:
         return True
     if re.search(r"签字|盖章|加盖公章", text) and \
             re.search(r"须|应|必须", text):
@@ -107,12 +124,54 @@ def guard_keep(h):
     # warning judges about contract duties made them keep boilerplate
     # too (round18 new2 remaining false alarms back up), so prompts
     # stay neutral and this deterministic shape list does the work.
-    if re.search(r"违约金|不得[^。；]{0,16}(转让|分包|转包)|拒绝接收不合格"
-                 r"|支付[^。；]{0,20}合同|付款|验收(书|结果|标准)"
-                 r"|考核[^。；]{0,20}(扣除|服务费)"
-                 r"|知识产权[^。；]{0,30}(归|承担)"
-                 r"|需满足的资格要求|资质[^。；]{0,20}质疑"
-                 r"|开标一览表|偏离表|挂靠|转包|资质证明", text):
+    # round19-B narrow exception: 详见 / blank-reference form field
+    # （预付款扣回方式详见 / ；) carries no contract substance; the
+    # bare 付款 shape must not block its downgrade. Any filled value
+    # after 详见 still hits the guard below.
+    _blank_ref = re.search(r"详见\s*/\s*[；;。]?\s*$", text)
+    if not _blank_ref and re.search(
+            r"违约金|不得[^。；]{0,16}(转让|分包|转包)|拒绝接收不合格"
+            r"|支付[^。；]{0,20}合同|付款|验收(书|结果|标准)"
+            r"|考核[^。；]{0,20}(扣除|服务费)"
+            r"|知识产权[^。；]{0,30}(归|承担)"
+            r"|需满足的资格要求|资质[^。；]{0,20}质疑"
+            r"|开标一览表|偏离表|挂靠|转包|资质证明", text):
+        return True
+    # round19-B form-residue tightening (guard only ever adds keeps):
+    # a form-shaped line carrying substantive content is a true hit
+    # even when both judges read it as template residue -- filled-in
+    # numeric thresholds, and sentence-form commitment/declaration
+    # substance (a mere field label 承诺函/声明函 title or a filling
+    # instruction 注：…标注√ does not match: a commitment subject or
+    # 郑重声明/承诺如下 shape is required).
+    if re.search(r"(保证金|限价|注册资本|合同金额|投标报价|预算金额)"
+                 r"[^。；]{0,24}\d[\d,.]*\s*(万元|元|%)", text):
+        return True
+    if re.search(r"(郑重声明|承诺如下|声明如下|特此声明|特此承诺)", text):
+        return True
+    if re.search(r"(我公司|本公司|投标人|供应商|我方)[^。；]{0,30}"
+                 r"(承诺|声明|保证)[^。；]{0,60}"
+                 r"(不存在|全部由|无串通|无行贿|未被|不分包|不转包|"
+                 r"真实|合法|有效)", text):
+        return True
+    # round19-B fresh600 true-loss shapes (guard only adds keeps;
+    # fitted on this round's losses like round18, next round must
+    # re-verify on a fresh sample): substantive contract duties the
+    # judges read as 合同执行 boilerplate, plus material-list items
+    # （培训计划（如有）) read as form residue. Round16 calibre:
+    # contract-party substantive obligations count as true hits.
+    if re.search(r"逾期利息|迟延支付|验收合格后方可|有权拒收|履行义务"
+                 r"|履行合同义务|赔偿责任|不得延迟履行|照价赔偿"
+                 r"|负责与[^。；]{0,30}协调|总体管理、协调"
+                 r"|服务期限[:：][^。；]{0,12}年|运维保障服务期限"
+                 r"|(培训计划|实施方案|服务方案|技术方案|工作计划|应急预案)"
+                 r"[^。；]{0,8}(如有|；|;)"
+                 r"|承包人不得[^。；]{0,24}串通"
+                 r"|委托[^。；]{0,24}检测机构|法定检测", text):
+        return True
+    if re.search(r"(乙方|承包人)[^。；]{0,24}(应|不得|必须|严禁|负责|承担|保证)"
+                 r"[^。；]{0,40}(合同|施工|服务|质量|安全|协调|管理|费用"
+                 r"|损失|责任|义务|要求|参观|噪音)", text):
         return True
     ctx = (h.get("context_prev", "") + "|" + h.get("context_next", ""))
     for cat in _categories(h):
@@ -123,6 +182,7 @@ def guard_keep(h):
 
 
 VERIFY_SYSTEM = """你是审标覆盖护栏的对抗复核员。另一判定员把下面命中行判为误报（拟降级为汇总处置）。你的任务是尽力找出它其实是真命中的理由：只要该行或其上下文含投标人须逐条核对的资格条件/废标无效后果/★▲实质性要求/证明材料义务/承诺声明/期限金额门槛/失信资格后果/联合体分包限制，或你拿不准，就判真命中（否决降级）。只有确属政策背景/名单碎行/定义说明/标题目录/表单残留/程序叙述/评分描述/合同执行/背景信息且无逐条处置价值，才判误报（同意降级）。
+表单残留复核口径（round19-B，与初判同口径，勿用更严的旧口径否决）：字段名罗列/表头行/空白填空位（下划线/斜线/括号占位）/模板标题/勾选标注与填写方法说明，即使字段名含联合体/分包/资质/业绩/控股/签字盖章/质疑等红线词，只要本行无具体门槛金额日期后果、无成句承诺内容、无明确材料提交义务，就同意误报（表单残留），不要仅因红线词或签章字样否决。反之，行内已填具体数值门槛、成句承诺声明实质内容、材料提交义务、无效废标后果、开标一览表/偏离表组成的，必须判真命中否决降级。
 程序叙述复核口径（round18，与初判同口径，勿用更严的旧口径否决）：法定通用流程复述（质疑投诉办法与制作说明、澄清补正程序、开标唱标评审组织、专家抽取、代理通知公告、答疑踏勘安排、结果公告与中标通知发放、不可抗力/合同变更通用通知）即使写供应商应提交质疑函/投诉书/澄清材料，只要是条件性救济或通用流程、不决定本项目投标文件内容/资格/报价、且无本项目特有日期金额份数参数与逾期拒收/无效后果，就同意误报（程序叙述），不要仅因出现供应商动作或材料字样否决。反之，行内含本项目具体日期时刻/金额/份数/期限、逾期拒收或无效后果、密封签章解密递交保证金到账投标有效期等提交动作门槛的，必须判真命中否决降级。
 只输出JSON数组 {"id":"...","label":"真命中或误报","type":"...","reason":"一句话"}，不许漏条。"""
 

@@ -7,14 +7,78 @@ netted away), and a bootstrap 95% CI (seed fixed). When mines carry
 a "file"/"cluster" field, CI uses cluster bootstrap resampling whole
 files (round15, W02 D8 formal F167-F178 口径: 同文件雷相关, 按条
 bootstrap 低估区间宽度); otherwise item bootstrap as before.
+
+Round19 (借鉴 W02 不一致对/McNemar/同错率): also reports the
+discordant pairs (不一致对: bare-only vs enhanced-only, ids listed),
+McNemar exact two-sided p on the discordant split (binomial,
+preferred at small discordant counts) plus the continuity-corrected
+chi-square, and same-error accounting: both_miss (同错) count and
+rate over n, error-set Jaccard overlap, both_hit (同对) and raw
+agreement. Gain pp alone hides whether the two arms fail on the
+same mines (同错率高 = 增益无新信息) or on different ones.
 Input JSON: {"mines":[{"id":"M1","file":"A","bare":true,
 "enhanced":false},...]}
 or two hit-id lists: {"all":[...],"bare":[...],"enhanced":[...]}
 Usage: paired_eval.py RESULT.json ; exit 0.
 """
 import json
+import math
 import random
 import sys
+
+
+def mcnemar_exact(bare_only, enhanced_only):
+    """McNemar exact two-sided p for discordant pair counts.
+
+    Under H0 (no paired difference) the discordant split is
+    Bin(b+c, 0.5); p = 2 * P(X <= min(b, c)), capped at 1.
+    No discordant pairs -> p = 1.0 (no evidence either way)."""
+    m = bare_only + enhanced_only
+    if m == 0:
+        return 1.0
+    k = min(bare_only, enhanced_only)
+    tail = sum(math.comb(m, i) for i in range(k + 1)) / 2 ** m
+    return min(1.0, 2 * tail)
+
+
+def paired_stats(rows):
+    """Discordant-pair / McNemar / same-error stats for paired rows.
+
+    rows: iterable of (id, bare_hit, enhanced_hit, cluster|None).
+    Definitions (all rates over n unless named otherwise):
+      discordant = bare_only + enhanced_only (不一致对)
+      same_error_rate = both_miss / n (同错率: 两路同漏占比)
+      error_overlap_jaccard = both_miss / |bare_miss ∪ enhanced_miss|
+        (1.0 = error sets identical; None when neither arm misses)
+      agreement_rate = (both_hit + both_miss) / n
+    """
+    rows = list(rows)
+    n = len(rows)
+    bare_only = [r[0] for r in rows if r[1] and not r[2]]
+    enhanced_only = [r[0] for r in rows if r[2] and not r[1]]
+    both_hit = [r[0] for r in rows if r[1] and r[2]]
+    both_miss = [r[0] for r in rows if not r[1] and not r[2]]
+    b, c = len(bare_only), len(enhanced_only)
+    m = b + c
+    # Continuity-corrected McNemar chi-square (df=1); exact p above
+    # is the headline at small m, chi2 kept for comparability.
+    chi2 = ((abs(b - c) - 1) ** 2 / m) if m else 0.0
+    err_union = len(both_miss) + b + c
+    return {
+        "n": n,
+        "bare_only_ids": bare_only, "enhanced_only_ids": enhanced_only,
+        "both_hit_ids": both_hit, "both_miss_ids": both_miss,
+        "discordant_pairs": m,
+        "discordant_rate": m / n if n else 0.0,
+        "mcnemar_exact_p": mcnemar_exact(b, c),
+        "mcnemar_chi2_cc": chi2,
+        "same_error_count": len(both_miss),
+        "same_error_rate": len(both_miss) / n if n else 0.0,
+        "error_overlap_jaccard":
+            (len(both_miss) / err_union) if err_union else None,
+        "both_hit_count": len(both_hit),
+        "agreement_rate": (len(both_hit) + len(both_miss)) / n if n else 0.0,
+    }
 
 
 def main() -> int:
@@ -75,6 +139,21 @@ def main() -> int:
           f"enhanced={e}/{n} ({e/n:.1%}) gain={(e-b)/n*100:+.1f}pp "
           f"CI95[{gains[250]:+.1f},{gains[9750]:+.1f}] ({ci_kind})")
     print(f"unique_hits={unique} harmful_flips={harmful}")
+    st = paired_stats(rows)
+    jac = st["error_overlap_jaccard"]
+    print(f"discordant_pairs={st['discordant_pairs']}/{n} "
+          f"({st['discordant_rate']:.1%}) "
+          f"bare_only={len(st['bare_only_ids'])} "
+          f"enhanced_only={len(st['enhanced_only_ids'])} "
+          f"mcnemar_exact_p={st['mcnemar_exact_p']:.4g} "
+          f"mcnemar_chi2_cc={st['mcnemar_chi2_cc']:.3f}")
+    print(f"same_error both_miss={st['same_error_count']}/{n} "
+          f"same_error_rate={st['same_error_rate']:.1%} "
+          f"error_overlap_jaccard="
+          f"{'n/a(两路无漏)' if jac is None else format(jac, '.3f')} "
+          f"both_hit={st['both_hit_count']}/{n} "
+          f"agreement={st['agreement_rate']:.1%}")
+    print(f"both_miss_ids={st['both_miss_ids']}")
     return 0
 
 

@@ -1,6 +1,15 @@
 #!/usr/bin/env python3
 """覆盖护栏: every scan hit must be accounted for in the review output.
 
+定义（round19-B）：「报警」=扫描命中行在报告里尚无处置交代
+（uncovered hit），是处置债，报警 ≠ 问题/缺陷/废标结论，禁止
+把报警数写成问题数。「剩余误报率」=语义降级后保留的报警中
+独立标注为误报的占比（保留误报/保留报警），分母不是全部扫描
+命中、也不是分类器假阳性率（无真阴性集）；汇报须连同原始
+误报占比、降级数、真误丢（被降级真命中/全部真命中）、n/N 与
+置信区间一起报，富集层只报分层不混入 random 总体口径。
+降级 ≠ 删除：降级命中仍须汇总处置声明才清除，无声明仍报警。
+
 v1.6.0 anti-gaming: a hit is covered only when ONE report line
 contains the id AND a disposition and is at least 20 chars, OR one
 line contains both the keyword and its location. Appendix id dumps

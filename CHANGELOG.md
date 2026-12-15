@@ -1,5 +1,31 @@
 # Changelog
 
+## 1.22.0 — 2026-12-15
+
+- 螺旋 round19 三路统一发版：A难样本/lane多evidence/计数
+  新鲜复验、B coverage定义与表单专项、C拉仓借鉴两机制落地。
+  全部外部token判定（收尾合成单测本地脚本），哨兵40/40、
+  单测11文件全过。
+- A难样本90雷有效82：lane/combined/裸模均100%、配对0pp、
+  有害翻转0（round18为3），天花板未打下、区分度只在报警
+  负担（lane62-74条/份 vs裸模19-37）。lane多evidence锚定：
+  reason每问题一段逐字摘录（≤6段、表格抄整行）、护栏保逐
+  字段剔编造段记evidence_dropped_segments。计数新鲜复验
+  56.0%(14/25)，远低于样本内84.6%，ratio_min 0/6。
+- B coverage定义节（报警≠问题、剩余误报率口径、降级≠删除）
+  +check_coverage/coverage_semantic表单残留专项：random400
+  剩余误报33.0%→29.7%真误丢0/241，form200 39.0%→34.1%。
+- C 2号F184 formal179份+2.05pp幻觉0，F151两问题未修复；
+  借鉴落地两项：①形态熔断degenerate_probe.shape_probe+
+  semantic_lane单批token上限按批缩放（700/条floor1200天花板
+  8000）+累计lane token熔断--lane-token-cap+严重重复abort
+  拆批，形态异常与内容判定分记（summary.shape_anomalies，
+  abort不改verdict、未判显式列出，与503立停分型）；
+  ②paired_eval不一致对+McNemar exact p+同错率/错误集
+  Jaccard/一致率。零重叠+双账、难度带校准、语料批次账待借。
+- 未根治：裸模天花板配对0pp、计数新鲜56.0%、coverage剩余
+  约三成、F151未修复。停止未满足继续。
+
 ## 1.21.0 — 2026-12-15
 
 - 螺旋 round18 四靶：造题严提示/计数定额/coverage程序叙述/

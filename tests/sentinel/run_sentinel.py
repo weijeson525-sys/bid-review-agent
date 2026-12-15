@@ -70,6 +70,10 @@ CASES = [
                          "count-lane-tender.txt"], 2),
     ("check_counts.py", ["count-lane-good.txt", "--tender",
                          "count-lane-tender.txt"], 0),
+    # round19 shape fuse: repetition abort + lane token cap
+    ("degenerate_probe.py", "repeat-loop.txt", 2),
+    ("degenerate_probe.py", ["closing-good.txt", "--token-cap=10",
+                             "--completion-tokens=99"], 2),
 ]
 
 
