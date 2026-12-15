@@ -1,0 +1,10 @@
+{"source": "synthetic", "total": 2, "hits": [
+ {"id": "H0001", "category": "降级背景", "categories": ["降级背景"],
+  "keyword": "业绩", "keywords": ["业绩"], "keywords_all": ["业绩"],
+  "keywords_by_cat": {"降级背景": ["业绩"]},
+  "downgraded_from": ["资格门槛"], "downgrade_reason": ["评分描述"],
+  "location": "p.3", "line": 2, "text": "业绩每有一项得5分，最高得15分"},
+ {"id": "H0002", "category": "资格门槛", "categories": ["资格门槛"],
+  "keyword": "联合体", "keywords": ["联合体"], "keywords_all": ["联合体"],
+  "keywords_by_cat": {"资格门槛": ["联合体"]},
+  "location": "p.3", "line": 3, "text": "本项目不接受联合体投标"}]}

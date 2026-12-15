@@ -10,6 +10,11 @@ F147 计数捕获 / F148 去重守卫):
   问题总数 != enumerated items, is flagged, never silently trusted.
 - 去重守卫: duplicate findings (same clause + normalized evidence)
   collapse to one, duplicates counted and reported.
+- 类型错位降级 (round16, 借鉴 W02 F180): same clause whose sources
+  cite incompatible evidence types (pure amount/date/percent/score
+  vs entity text) with non-unanimous verdicts is flagged 人工优先;
+  the merged verdict is never silently replaced by the
+  type-mismatched side.
 Usage: vote_merge.py A.json B.json [C.json...] [-o merged.json]
 Exit 2 when ties/count-mismatch need human review.
 """
@@ -20,6 +25,21 @@ import sys
 from collections import Counter
 
 STRICT = {"矛盾": 4, "未响应": 3, "未找到证据": 2, "部分响应": 1, "响应": 0}
+
+_NUMERIC_EVIDENCE = re.compile(
+    r'^\s*(?:[￥¥$]?\s*[\d,]+(?:\.\d+)?\s*'
+    r'(?:万元|元|%|％|分|个|项|天|年|月|日)?|'
+    r'\d{4}[-/年]\d{1,2}[-/月]\d{1,2}日?)\s*$')
+
+
+def evidence_type(evidence):
+    """F180 analogue: pure numeric/date evidence vs entity text."""
+    ev = (evidence or "").strip()
+    if not ev:
+        return "empty"
+    if _NUMERIC_EVIDENCE.match(ev):
+        return "numeric"
+    return "text"
 
 
 def load(path):
@@ -68,6 +88,11 @@ def main() -> int:
     for cid in sorted(per_clause, key=lambda x: str(x)):
         rows = per_clause[cid]
         votes = Counter(r.get("verdict") for r in rows)
+        etypes = {evidence_type(r.get("evidence")) for r in rows}
+        if len(votes) > 1 and "numeric" in etypes and "text" in etypes:
+            flags.append(f"类型错位嫌疑 {cid}: 证据类型{sorted(etypes)} "
+                         f"判定{dict(votes)} 人工优先"
+                         f"（F180降级，不自动采信更正方）")
         top = max(votes.values())
         winners = [v for v, c in votes.items() if c == top]
         tie = len(winners) > 1

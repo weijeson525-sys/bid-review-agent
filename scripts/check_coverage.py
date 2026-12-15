@@ -19,6 +19,13 @@ swallowed 6/16 true alarms stays banned. Clustered hits (scan
 same-line merge) are P0a if ANY category is P0a, and a summary
 declaration must cover EVERY category of the hit. Delete-section
 and appendix-dump gaming tests must still fail closed.
+Round16: scan_keywords may downgrade P0a background shapes to
+降级背景 (context-window judged, original category preserved).
+Gate semantics unchanged: P0A set is the same, true P0a hits still
+clear per-hit only; 降级背景 hits are retained in hits.json and
+clear only via an explicit 汇总处置：降级背景 declaration (or a
+per-hit disposition), never silently. Uncovered output counts
+downgraded hits separately so the summary debt stays visible.
 
 Usage: check_coverage.py hits.json REPORT.md [MORE.md ...] [--legacy]
        [--categories 废标判决,资格门槛]   # only gate these categories
@@ -239,8 +246,10 @@ def main() -> int:
                            for h in uncovered)
         p0a = sum(1 for h in uncovered
                   if set(_categories(h)) & P0A)
+        dg = sum(1 for h in uncovered
+                 if "降级背景" in _categories(h))
         print(f"uncovered clusters （类别x位置）: {len(clusters)} 簇, "
-              f"其中P0a逐条必清 {p0a} 条")
+              f"其中P0a逐条必清 {p0a} 条, 降级背景待汇总处置 {dg} 条")
         for (cat, loc), c in clusters.most_common(20):
             print(f"  CLUSTER [{cat}] @ {loc}: {c} 条")
     for h in uncovered[:200]:

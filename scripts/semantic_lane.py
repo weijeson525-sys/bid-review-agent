@@ -44,6 +44,10 @@ cannot hide an inconsistency the bid itself introduced. --generic-all
 restores the old unconditional 19-clause behaviour; --no-generic drops
 the generic list entirely. P2 findings are judged and reported but do
 not count as alarms for the exit code (P2 = noted, not 刷屏).
+Round16: derived clauses carry disposition/disposition_reason;
+wide noise (contract 甲/乙方 duties, policy, background, fragments)
+is retained at P2, hard discard only for pure procedure/scoring/
+definition/form shapes behind guardrails.
 Exit 2: any alarm-grade (P0/P1) 未响应/矛盾/未找到证据/部分响应,
         invalid evidence, coverage gap.
 Exit 3: pool 429/503 hard stop.
@@ -889,7 +893,176 @@ def _is_noise_clause(t):
     return False
 
 
-def derive_clauses(tender):
+# round16 clause disposition (boss decision 2026-12-15): wide noise is
+# downgraded to P2 and RETAINED (judged, noted, queryable -- never
+# silently discarded), because the round15 labelled dropped set was
+# 22.3% true obligations (contract-chapter 甲/乙方 duties) and true-
+# obligation loss was ~15%. Hard discard is limited to pure
+# procedure / scoring / definition / form shapes, each behind
+# guardrails (star/material/redline/numeric/bidder-duty shapes can
+# never be hard-dropped). P2 findings do not count as alarms or
+# trigger exit 2, but stay in clauses/findings with disposition_reason
+# so a human can audit the P2 pool. _is_noise_clause above is kept as
+# the wide-noise detector; it no longer means "discard".
+
+def _hard_drop_guard(t):
+    if _strong_keep_clause(t): return True
+    if re.search(r'[★▲]',t): return True
+    if re.search(r'(?:须|应|需|必须)(?:提供|提交|附|出具)|证明材料|声明函|承诺函|承诺书',t) and re.search(r'须|应|需|必须|提供|提交|附',t): return True
+    if re.search(r'控股|行贿|贿赂|恶意串通|串通投标|失信|虚假|弄虚作假|不接受联合体|不允许(?:转包|分包)|未与其他单位组成联合体|不得(?:转包|分包)',t): return True
+    if re.search(r'(?:中标人|成交供应商|供应商|投标人)[^。；]{0,30}签订[^。；]{0,20}合同|签订合同[^。；]{0,30}\d+\s*日',t): return True
+    # round16 fresh hard-true guard holes: remedy duties, form duties
+    # with real submission content, money/prohibition/consequence
+    if re.search(r'(?:质疑|投诉)[^。；]{0,40}(?:提出|工作日内|附件材料提供|书面形式)|投诉书应|提出质疑|向[^。；]{0,24}(?:投诉|质疑)|合同公告及备案',t): return True
+    if re.search(r'违反保密义务|成交单位与采购人应当[^。；]{0,30}签订|考核奖惩制度|二次报价为最终报价|应当予以保密|要求盖章的内容|联合体牵头人负责|投标数据应列明|合同期限届满即终止|方案包含详细的|付款方式先服务后收费|应当年审而未年审|须经合同当事人签字|具备有效[^。；]{0,16}营业执照|提出询问[^。；]{0,30}作出答复',t): return True
+    if re.search(r'(?:附|提供|按招标文件要求提供)[^。；]{0,24}授权委托书|授权委托书按|加盖[^。；]{0,16}公章|封口处加盖|持证上岗|职业资格证书|缴纳[^。；]{0,16}(?:代理服务费|费用)|联合体的牵头人|格式应为|提供本单位制造|履约保证金[^。；]{0,24}退还|有权[^。；]{0,20}拒绝[^。；]{0,16}响应|不向[^。；]{0,40}提供礼品|同意向贵方提供|争议评审小组|人员必须持',t): return True
+    if re.search(r'(?:保证金|违约金|质保金|质量保证金|付款|支付|限价|截止|有效期|工期|质保期)[^。；]{0,24}\d',t): return True
+    if re.search(r'无效(?:投标|响应|文件)|投标无效|否决投标|废标|不得参加|取消[^。；]{0,8}资格',t) and not re.search(r'(?:情形|条件|如下|：|:)\s*$',t): return True
+    if _clause_keep_guard(t): return True
+    return False
+
+def _hard_drop_clause(t):
+    if _hard_drop_guard(t): return None
+    # definition pure
+    if re.search(r'(?:是指|系指|指的是|所称|以下简称|定义如下|词语含义)',t) and not re.search(r'须|必须|不得|应当[^。；]{0,12}(?:提供|提交|承担|支付)',t):
+        return '定义'
+    if re.search(r'^(?:\d+(?:\.\d+)*)?[^。；]{2,20}(?:定义|含义)\s*$',t): return '定义'
+    # scoring pure: tier/points/method, no material duty (guarded)
+    if re.search(r'(?:得|最高得|最多得|满分|扣)\s*\d+(?:\.\d+)?\s*分|得0分|不得分|主观分|客观分|评分标准|评分办法|评审因素|评分细则|综合评分法|价格评分|报价得分|评审内容',t) \
+       and not re.search(r'证明|证书|报告|复印件|扫描件|声明函|承诺函',t):
+        return '评分'
+    if re.search(r'^\d+[^。；]{2,24}0[-~～]\d+(?:\.\d+)?\s*分',t): return '评分'
+    # form pure
+    if re.search(r'_{3,}|\*{3,}',t) and not re.search(r'具体内容|情况|声明|承诺|不得|虚假',t): return '表单'
+    if re.search(r'(?:签字或盖章|签字或签章|单位公章|（公章）|（盖章）|电子签章)[）)]?\s*[:：]?\s*$',t): return '表单'
+    if re.match(r'^(?:附件\s*\d+(?:[-－]\d+)?[:：]?|第[一二三四五六七八九十\d]+章|[\d.]+[、.]?)?[^。；：:]{2,24}(?:一览表|情况表|响应表|偏离表|格式|证明书|授权委托书|声明书|承诺书)\s*(?:（格式）)?\s*$',t): return '表单'
+    if re.match(r'^(?:\d+(?:\.\d+)*[.、]?|[一二三四五六七八九十]+、|第\d+条)[^。；：:]{2,20}$',t) and not re.search(r'应|须|不得|必须|提供|提交|承担|保证金|违约|资格|★|▲',t): return '表单标题'
+    if re.search(r'^(?:投标人|供应商|法定代表人|法人代表|单位名称|承诺人|响应人)[^。；]{0,20}[:：]\s*$',t): return '表单'
+    if re.search(r'日期[:：]\s*(?:年\s*月\s*日)?\s*$',t) and len(t)<60: return '表单'
+    # procedure pure: committee/purchaser/agent acts, no bidder duty/consequence
+    if re.search(r'(?:磋商小组|评标委员会|评审小组|评审委员会|评审专家)',t) \
+       and re.search(r'组成|审查|评审|推荐|确定|打分|评分|排序|保密|回避|补足|告知|编写评审报告|综合比较|评价|启动[^。；]{0,12}程序|成员',t) \
+       and not re.search(r'(?:供应商|投标人)(?:应|须|必须|不得|提交|提供)|无效|废标|否决',t):
+        return '程序'
+    if re.search(r'(?:采购人|采购代理机构|代理机构|招标人|交易中心|集中采购机构)[^。；]{0,30}(?:公告|通知书|澄清或者修改|作出答复|发布[^。；]{0,12}公告|确定成交|组织[^。；]{0,12}评审|协助[^。；]{0,12}审查|解除[^。；]{0,16}加密|发出[^。；]{0,16}通知)',t) \
+       and not re.search(r'(?:供应商|投标人|乙方|承包人)(?:应|须(?!知)|必须|不得)',t):
+        return '程序'
+    if re.search(r'(?:公告期限|结果公告|成交结果公告|发布废标公告|重新开展采购活动|终止[^。；]{0,12}采购活动|质疑[^。；]{0,24}(?:答复|不予受理)|询问[^。；]{0,24}答复)',t) \
+       and not re.search(r'(?:供应商|投标人)(?:应|须|必须|不得|提出)',t):
+        return '程序'
+    if re.search(r'^(?:\d+[.、])?\s*(?:开启|开标|唱标)[^。；]{0,40}(?:公布|记录|存档|签字确认)',t): return '程序'
+    return None
+
+def _alarm_guard_clause(t):
+    if _strong_keep_clause(t): return True
+    if re.search(r'[★▲]',t): return True
+    if re.search(r'(?<!不)(?:须|应|需|必须)(?:提供|提交|附|出具)[^。；]{0,30}(?:证书|证明|报告|复印件|扫描件|声明函|承诺函|材料|文件|营业执照)',t) and not re.search(r'不需提供|无需提供|无须提供',t): return True
+    if re.search(r'(?:投标人|供应商|承包人|乙方|中标人|我方|我公司)(?:不得|禁止|严禁|必须|应当|须(?!知))[^。；]{0,40}(?:无效|废标|否决|取消|违约|承担|提供|提交|缴纳|保证金|分包|转包|串通|行贿|控股)',t): return True
+    if re.search(r'控股|行贿|恶意串通|不得参加投标|取消[^。；]{0,8}资格',t): return True
+    return False
+
+def _wide_p2_clause(t):
+    # strong form/scoring/composition shapes override generic guards:
+    # a scoring rubric mentioning ▲ or a form blank mentioning 声明函
+    # is not itself the star/material duty (that duty lives elsewhere)
+    if re.search(r'主观分|客观分|综合打分|进行相应评分|评委根据|评审[^。；]{0,20}打分',t) and not re.search(r'须提供|应提交|须附|证明材料',t):
+        return '评分描述'
+    if re.search(r'_{3,}',t) and re.search(r'公章|签章|签字|日期|名称|法定代表人',t) and not re.search(r'具体内容|不得|虚假|承诺不实',t):
+        return '表单残留'
+    if re.search(r'(?:在此粘贴|粘贴[^。；]{0,16}复印件)|(?:委托人|受托人|法定代表人)[^。；]{0,12}签章[:：]\s*$',t):
+        return '表单残留'
+    if _alarm_guard_clause(t): return None
+    if _is_noise_clause(t): return '宽型噪声(旧过滤)'
+    # other-party actor duty/right, bidder not actor
+    if re.search(r'(?:甲方|发包人|采购人|采购代理机构|代理机构|招标人|监理人|验收人员|验收工作组|交易中心|财政部门|建设单位|采购单位)[^。；]{0,36}(?:应当|应|须|负责|有权|将|可以|可根据|通知|告知|承担|支付|组织|确定|发布|公告)',t) \
+       and not re.search(r'(?:乙方|承包人|供应商|投标人|中标人)(?:应|须(?!知)|必须|不得|承担|负责|提供|提交)',t):
+        return '他方主体'
+    if re.search(r'(?:磋商小组|评标委员会|评审小组|评审委员会|评审专家|评标时|评审时)',t) \
+       and not re.search(r'(?:供应商|投标人)(?:应|须|必须|不得|提交|提供)',t):
+        return '评审程序'
+    # scoring rubric description
+    if re.search(r'主观分|客观分|\d+\s*[-~～]\s*\d+\s*分|得\s*\d+(?:\.\d+)?\s*分|满分\s*\d|评分标准|评分办法|评审因素|评分细则|综合评分|评审内容|打分',t):
+        return '评分描述'
+    if re.search(r'(?:方案|预案|理解|分析)[^。；]{0,40}(?:详细|完善|可行性强|准确理解|全面理解|针对性强|合理性强)',t) and not re.search(r'须|应提供|必须|不得',t):
+        return '评分描述'
+    # definition / interpretive / applicability
+    if re.search(r'(?:是指|系指|指的是|所称|以下简称|仅适用于|采用[^。；]{0,30}合同条件|合同文件的?优先顺序|有效组成部分|以[^。；]{0,24}为准)',t):
+        return '定义解释'
+    # policy background
+    if re.search(r'(?:各级政府部门|各地区|各部门|国务院|财政部|事业单位[^。；]{0,30}不属于中小企业|中小企业划型|政府采购促进中小企业|节能产品|环境标志产品|正版软件|政策告知|融资|贷款服务)',t) \
+       and not re.search(r'声明函|专门面向|须提供|应提交',t):
+        return '政策背景'
+    # background info block
+    if re.search(r'(?:项目基本情况|采购人信息|采购代理机构信息|项目联系方式|总目录|目录第一部分)',t): return '背景信息'
+    if re.match(r'^(?:项目编号|项目名称|采购人|招标人|项目预算|预算金额|采购方式|招标方式|建设地点|资金来源|代理机构|联系人|联系电话)[：:]',t): return '背景信息'
+    # form residue / heading / fill blank
+    if re.search(r'_{3,}|\*{3,}',t): return '表单残留'
+    if re.match(r'^(?:\d+(?:\.\d+)*[.、]?|[一二三四五六七八九十]+、|第\d+条)[^。；：:]{2,22}$',t) and not re.search(r'应|须|不得|必须|提供|提交|承担|保证金|违约|资格',t): return '标题残留'
+    if re.search(r'(?:粘贴[^。；]{0,20}扫描件|授权委托书（格式）|响应文件有关格式|投标文件有关格式|（格式）)',t) and not re.search(r'须|必须|应当[^。；]{0,16}(?:提供|提交|盖章|签字)',t): return '表单残留'
+    # contract boilerplate / bilateral / other-party rights
+    if re.search(r'(?:双方应|合同当事人|本合同|专用合同条款|通用合同条款|不可抗力[^。；]{0,30}(?:磋商|免除|不承担)|争议[^。；]{0,20}(?:和解|协商|仲裁|诉讼))',t) \
+       and not re.search(r'(?:乙方|承包人|供应商|投标人)(?:应|须|必须|不得|承担|负责|提供|提交|支付)',t):
+        return '合同套话'
+    if re.search(r'(?:乙方|承包人|供应商|投标人|中标人)(?:有权|可以)',t) and not re.search(r'须|必须|不得|应当',t): return '权利许可'
+    if re.search(r'(?:乙方|承包人|供应商)不承担[^。；]{0,12}责任',t): return '免责'
+    # fragments: dangling conditional / unclosed / intro without items
+    if re.search(r'(?:的|或者|以及|包括但不限于：?|如下：?|要求为：?|情形之一：?)\s*$',t) and not re.search(r'须提供|应提交|不得|无效|废标',t): return '碎片'
+    if t.count('（')>t.count('）')+1 or t.count('(')>t.count(')')+1: return '碎片'
+    if len(t)<=16 and not re.search(r'★|▲|须|不得|保证金|违约|资格|无效',t): return '碎片'
+    # bidder only as object / passive mention
+    if re.search(r'(?:向|对|给|为|通知|告知|要求)(?:乙方|承包人|供应商|投标人)',t) and not re.search(r'(?:乙方|承包人|供应商|投标人)(?:应|须|必须|不得|承担|负责)',t): return '投标人作宾语'
+    # --- round16 wide expansion (retained-noise types) ---
+    if re.search(r'(?:由以下部分组成|文件包括[:：]|文件由[^。；]{0,24}构成|响应文件由|投标文件由|磋商文件包括|招标文件包括|组成部分包括)',t): return '文件组成'
+    if re.search(r'(?:具有同等法律效力|互为说明|相互解释|语言文字[^。；]{0,20}(?:编写|解释)|合同条件”采用|合同条件采用|暂列金额[^。；]{0,24}包含|开始当天不计入|期限最后一天的截止时间)',t): return '定义解释'
+    if re.search(r'^(?:\d+(?:\.\d+)*)?\s*[^。；]{2,16}[:：][^。；]{0,40}(?:的供应商|的投标人|查询时间|是指)',t): return '定义解释'
+    if re.search(r'(?:残疾人福利性单位定义|福利性单位应当同时满足|中小企业[^。；]{0,30}(?:扶持政策|主管部门|认定)|适宜由中小企业提供|编写繁琐|磋商原则[:：]|坚持公平、公正)',t): return '政策背景'
+    if re.search(r'(?:最高限价[:：][^。；]{0,30}采购需求[:：]|获取时间[:：]|采购单位[:：][^。；]{0,40}目录|已具备招标条件|技术支持热线|操作手册下载|不收取投标保证金|保证金（本项目不适用）)',t): return '背景信息'
+    if re.search(r'(?:监理人|发包人|采购人|采购代理机构|代理机构|建设单位|交易中心|工作人员)[^。；]{0,40}(?:开标|开启解密|解除[^。；]{0,16}加密|查询[^。；]{0,20}信用记录|负责查询|组织维修|发出[^。；]{0,16}指示|审查完毕)',t) and not re.search(r'(?:乙方|承包人|供应商|投标人)(?:应|须(?!知)|必须|不得|承担|负责|提供|提交)',t): return '他方主体'
+    if re.search(r'(?:投标人不需提供|无需投标人|无须供应商提供|由采购人或代理机构负责查询|由采购人查询)',t): return '他方主体'
+    if re.search(r'(?:合格供应商可|供应商可前往|供应商可对已完成上传|请供应商事先熟悉|凡愿参加投标)',t): return '程序叙述'
+    if re.search(r'(?:澄清文件将作为|批准应以书面形式发出|签到操作|解除[^。；]{0,16}加密|顺延开标时间|相同品牌[^。；]{0,24}按一家|磋商报价分为初次报价|确定中标人[^。；]{0,30}得分[^。；]{0,20}相同|认定其投标无效，并书面报告|质疑[^。；]{0,24}工作日内提出)',t): return '程序叙述'
+    if re.search(r'(?:单位[:：]元|正本[壹一]份[，,]?副本|供应商名称[:：]X{2,}|日期[:：]X{2,}|人民币（大写）\[|序单价合价|主要技术设备名称型号规格|委托代理人本单位证明（提供)',t): return '表单残留'
+    if re.search(r'(?:格式见《|格式见|自拟）|内容及格式由供应商自拟|资格审查资料\d*[、.]供应商基本情况表)',t) and not re.search(r'须(?!知)|必须|不得',t): return '表单残留'
+    if re.search(r'(?:发包人和承包人应|合同各方|合同协议条款将由|共同签署|分包合同价款由|承包人不承担费用|审价完成后|竣工完成，验收合格后付|付款方式[^。；]{0,24}支付|一次性付款方式|违约金数额为[^。；]{0,30}（大写|预付款应与合同价款一并结算|解除合同的，按照第)',t): return '合同套话'
+    if re.search(r'(?:准确理解|全面理解|表述内容完整、合理|效果图设计精美|主观解)',t): return '评分描述'
+    if re.search(r'(?:关于延期最长不得超过|给他人造成损失的，并应依照|与供应商有其他可能影响)',t): return '碎片'
+    if re.search(r'^[\d.]*\s*(?:分包的确定|允许分包的专业工程包括)',t): return '标题残留'
+    if re.search(r'(?:磋商小组|评标委员会)[^。]{0,60}(?:最后报价|提交最后报价)',t): return '评审程序'
+    if re.search(r'(?:甲方|发包人)[^。；]{0,24}(?:迟延支付|逾期支付|拒付|无正当理由拒付)[^。；]{0,40}(?:乙方有权|有权解除)',t): return '合同套话'
+    if re.search(r'(?:响应文件|投标文件)（含[^）]{0,40}等）\s*$|担保有效期自|^[“\"][^”\"]+[”\"]指|临时占地包括',t): return '定义解释'
+    if re.search(r'(?:发包人不得同时预留|不得从保证金中扣除|采购人需追加[^。]{0,90}补充合同|分包合同价款由)',t): return '合同套话'
+    if re.search(r'(?:承诺事项名称[:：]选择|试验条件[:：]无\s*$|专业人员分类及人数[:：]（|请仔细核对投标文件|内控制度[:：]①)',t): return '表单残留'
+    if re.search(r'(?:投诉人为|代理人办理投诉|评标工作结束后[^。；]{0,30}不得擅自|是否退还响应文件|相同品牌[^。；]{0,40}按一家|可不再重复提交|澄清或者修改的内容可能影响|符合性检查[:：]依据|资格性审查和符合性审查合格)',t): return '程序叙述'
+    if re.search(r'(?:甲方在任何时候可以向乙方发出|任何单位和个人都不得干扰|监理人应在收到|采购人在验收中[^。]{0,80}提出书面异议|采购人在验收中发现|合同中有类似项目的，参照)',t): return '他方主体'
+    if re.search(r'(?:纸质版与[^。；]{0,30}不一致，以上\s*$|残疾人[^。；]{0,30}支付了不低于)',t): return '政策背景'
+    if re.search(r'确定中标人[^。]{0,80}得分[^。]{0,40}相同',t): return '程序叙述'
+    if re.search(r'(?:响应文件的递交\d*[.、]磋商响应文件（提供电子备份|暂估价项目[^。；]{0,30}采取第\d+种方式|录制于\d{4}年)',t): return '程序叙述'
+    # round16 fresh alarm-noise types
+    if re.search(r'(?:评审过程中，不得去掉|供应商（社会资本）只有\d+家|公布[^。；]{0,24}供应商名称及签到|推荐综合得分排名|信用信息查询记录及相关证据应当|采用公告方式邀请供应商|修改招标文件的时间距投标截止|中止电子开标|工作人员不得擅离职守|无法上传加密电子响应文件时，请|资格证明文件进行审查，以确定|未通过资格审查的供应商[^。；]{0,16}不得进入评标|异常低价情形之一的，评标委员会应当启动)',t): return '程序叙述'
+    if re.search(r'(?:目录第一章|第\d+页共\d+页目录|\.{6,}\d|集中采购机构[:：][^。；]{0,30}目录)',t): return '标题残留'
+    if re.search(r'(?:根据投标人提供的[^。；]{0,24}进行综合评价|方案完整，提供有针对性的|联合体投标业绩[^。；]{0,24}较高的一方认定|总得分＝|考核[:：]①|每提供一项得\s*$)',t): return '评分描述'
+    if re.search(r'(?:政府采购政策功能|采购本国货物|鼓励采购单位优先采购|见投标人须知前附表|本招标文件适用于|电子响应文件为准\s*$|加密的电子投标文件为)',t): return '政策背景'
+    if re.search(r'(?:养护工程[:：]指|此项金额应不包括|附[:：]法定代表人和公司职工身份证|附[:：]牵头人法定代表人身份证明|日期[:：]年月日第\d+页)',t): return '定义解释'
+    if re.search(r'(?:监理人在试车记录上签字|潜在投标人应在[^。；]{0,30}获取（下载）招标文件|投标预备会☑不召开|响应性评审标准[:：]见|实质性要求”是指|第2种方式[:：]承包人按照|检查[^。；]{0,20}密封情况|一档（\d+分）|实施方案进行评分|一个标段对应生成一个文件夹|应当及时组织工程验收|政府采购合同进行公告|更正公告一旦发布|响应文件的组成详见|基准日期[:：]|敬请谅解|合同文件构成|分包人[:：]指|分包合同价款支付的约定[:：]无|是否允许递交备选报价|磋商结束，供应商进行网上最终报价|合同适用中华人民共和国法律|条款号应与前两部分|履约担保的金额[:：]/|停止评审并向采购人|投标人不足3家的，不得开标|预付款用于承包人|评审基准价\s*$|响应文件的语言及计量单位|自行组织验收组织方式)',t): return '程序叙述'
+    return None
+
+def _clause_disposition(t):
+    w0=_wide_p2_clause(t)
+    if w0 in ('评分描述','表单残留') and re.search(r'主观分|客观分|综合打分|在此粘贴|_{3,}',t):
+        return ('p2',w0)
+    if re.search(r'(?:甲方|发包人)[^。；]{0,24}(?:迟延支付|逾期支付|拒付)[^。；]{0,40}乙方有权|监理人应在收到|可不再重复提交|投标人不需提供|无需投标人|甲方在任何时候可以向乙方发出',t):
+        return ('p2','他方主体/豁免')
+    if _strong_keep_clause(t): return ('keep','强护栏')
+    h=_hard_drop_clause(t)
+    if h: return ('drop',h)
+    w=_wide_p2_clause(t)
+    if w: return ('p2',w)
+    return ('keep','')
+
+def derive_clause_pool(tender):
+    """(clauses, hard_dropped): clauses = keep+P2 retained with
+    disposition fields; hard_dropped = pure procedure/scoring/
+definition/form discards with reasons, for audit/sampling."""
     # round13 T-clause granularity governance: a parent intro
     # （以下条件：/包括：/至少包含：) absorbs its （n） enumeration /
     # table rows into ONE clause with the subitem checklist preserved
@@ -952,7 +1125,10 @@ def derive_clauses(tender):
                 continue
         groups.append(seg)
         i += 1
-    raw, seen = [], set()
+    # round16 disposition: keep (alarm-grade by _grade) / p2 (wide
+    # noise retained, grade forced P2) / drop (pure procedure/
+    # scoring/definition/form only, recorded in hard_dropped).
+    raw, hard_raw, seen = [], [], set()
     for seg in groups:
         if seg in seen or not REQ_HINT.search(seg):
             continue
@@ -960,40 +1136,75 @@ def derive_clauses(tender):
             continue  # short ★/▲ duties (★须提供检测报告) are kept
         if _HEADING.match(seg):  # heading-only line, no requirement
             continue
-        if _is_noise_clause(seg):  # round14 subject filter (see above)
-            continue
         seen.add(seg)
-        raw.append(seg[:1400])
-    # Near-duplicate dedup (same obligation restated in two articles):
-    # char-bigram Jaccard > 0.60 keeps the longer statement only.
-    # Containment >= 0.88 (shorter clause's bigrams almost all inside
-    # the longer, numbers a subset) also merges: same obligation
-    # stated once briefly and once in full must not alarm twice.
+        action, reason = _clause_disposition(seg)
+        rec = {"text": seg[:1400], "disposition": action,
+               "disposition_reason": reason}
+        (hard_raw if action == "drop" else raw).append(rec)
+    kept = _dedup_recs(raw)
+    hard_dropped = _dedup_recs(hard_raw)
+    clauses = []
+    for i, rec in enumerate(kept):
+        grade = "P2" if rec["disposition"] == "p2" else _grade(rec["text"])
+        clauses.append({"id": "T%02d" % (i + 1), "text": rec["text"],
+                        "grade": grade,
+                        "disposition": rec["disposition"],
+                        "disposition_reason": rec["disposition_reason"]})
+    clauses.sort(key=lambda c: (c["grade"], c["id"]))
+    return clauses, hard_dropped
+
+
+def derive_clauses(tender):
+    return derive_clause_pool(tender)[0]
+
+
+def _dedup_recs(recs):
+    """Near-duplicate dedup (same obligation restated in two
+    articles): char-bigram Jaccard > 0.60 keeps the longer statement
+    only; containment >= 0.88 (numbers a subset) also merges.
+    Near-duplicates with different numbers are different duties
+    （质保60天 vs 90天): never merge those (audit H6). Bigram/number
+    sets are cached per record (round16: the old loop recomputed
+    them for every pair, O(n^2) set rebuilds on 54-doc runs)."""
+    for rec in recs:
+        rec["_bg"] = _bigrams(rec["text"])
+        rec["_nums"] = set(re.findall(r"\d+(?:\.\d+)?", rec["text"]))
     kept = []
-    for seg in sorted(raw, key=len, reverse=True):
-        bs = _bigrams(seg)
-        s_nums = set(re.findall(r"\d+(?:\.\d+)?", seg))
+    # Inverted bigram index over kept records: a duplicate must share
+    # bigrams, so only kept records sharing >=1 bigram are compared
+    # (exact same decisions as all-pairs; 327-page tenders otherwise
+    # spend minutes in O(n^2) set comparisons).
+    index = {}
+    for rec in sorted(recs, key=lambda r: len(r["text"]), reverse=True):
+        bs, s_nums = rec["_bg"], rec["_nums"]
+        shared = Counter()
+        for bg in bs:
+            for ki in index.get(bg, ()):
+                shared[ki] += 1
         dup = False
-        for k in kept:
-            k_nums = set(re.findall(r"\d+(?:\.\d+)?", k))
-            bk = _bigrams(k)
-            jac = len(bs & bk) / max(1, len(bs | bk))
-            contain = len(bs & bk) / max(1, min(len(bs), len(bk)))
-            # Near-duplicates with different numbers are different
-            # duties （质保60天 vs 90天): never merge those (audit H6).
+        for ki, inter in shared.items():
+            k = kept[ki]
+            bk, k_nums = k["_bg"], k["_nums"]
+            jac = inter / max(1, len(bs) + len(bk) - inter)
+            contain = inter / max(1, min(len(bs), len(bk)))
             if s_nums == k_nums and jac > 0.60:
                 dup = True
                 break
-            if contain >= 0.88 and s_nums <= k_nums and len(seg) < len(k):
+            if contain >= 0.88 and s_nums <= k_nums \
+                    and len(rec["text"]) < len(k["text"]):
                 dup = True
                 break
         if not dup:
-            kept.append(seg)
-    kept.sort(key=raw.index)
-    clauses = [{"id": "T%02d" % (i + 1), "text": seg, "grade": _grade(seg)}
-               for i, seg in enumerate(kept)]
-    clauses.sort(key=lambda c: (c["grade"], c["id"]))
-    return clauses
+            ki = len(kept)
+            kept.append(rec)
+            for bg in bs:
+                index.setdefault(bg, []).append(ki)
+    order = {id(r): i for i, r in enumerate(recs)}
+    kept.sort(key=lambda r: order[id(r)])
+    for rec in kept:
+        rec.pop("_bg", None)
+        rec.pop("_nums", None)
+    return kept
 
 def norm(s):
     # Preserve '.' between digits and '-' before a digit so 金额10.0元
@@ -1324,7 +1535,10 @@ def main():
             else:
                 bad += 1
     summary = {"clauses": len(clauses),
-               "grades": dict(Counter(c.get("grade", "-") for c in clauses)), "findings": len(findings),
+               "grades": dict(Counter(c.get("grade", "-") for c in clauses)),
+               "dispositions": dict(Counter(
+                   c.get("disposition", "-") for c in clauses)),
+               "findings": len(findings),
                "missing_ids": missing, "extra_ids": extra, "dup_ids": dup,
                "verdicts": dict(Counter(f["verdict"] for f in findings)),
                "evidence_invalid": sum(1 for f in findings

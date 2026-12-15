@@ -23,6 +23,11 @@ continuation fragments); same-line multi-category hits are clustered
 into ONE hit (category=highest priority, categories/keywords_all keep
 every category/keyword) so one disposition clears the line once --
 line-level recall unchanged, category detail preserved.
+Round16: P0a background shapes (policy/scoring/form/definition/
+procedure, judged with prev/next context window) downgrade to
+降级背景 category instead of dropping -- retained and summary-
+clearable, original category/reason on the hit; true-shape guard
+keeps redline/material/star hits P0a per-hit.
 """
 import argparse
 import json
@@ -110,7 +115,12 @@ def drop_reason(cat, kw, line, nxt_line):
     if not re.search(r"不接受联合体|不得分包|不得转包|不允许分包|"
                      r"未被列入|不得参加|无效|须提供|应提供|须逐条|"
                      r"不得将合同分包|专门面向|以联合体形式参加|控股|"
-                     r"声明函|须在《|提供《|组成联合体或者允许", own):
+                     r"声明函|须在《|提供《|组成联合体或者允许|"
+                     # round16: labelled covB true hits dropped by
+                     # round15 shapes （需提供证明材料/虚假资质承诺/
+                     # 恶意串通承诺/分包具体内容填空） -- never drop
+                     r"需提供|证明材料|虚假|恶意串通|"
+                     r"可以分包履行的具体内容", own):
         if re.search(r"中小企业|小微企业|合同份额|预留份额", own) \
                 and re.search(r"联合体|分包|视同|价格.{0,6}扣除|"
                               r"参加评审|预留", own):
@@ -303,14 +313,110 @@ def drop_reason(cat, kw, line, nxt_line):
     return None
 
 
+# round16 coverage downgrade (boss decision: wide noise -> P2-style
+# retention, redline first). A P0a hit whose line shape + context
+# window (prev/next line) shows policy/scoring/form/definition/
+# procedure background is NOT dropped: its category becomes
+# 降级背景 (summary-declaration clearable in check_coverage, like
+# other non-P0a categories), original category/reason preserved on
+# the hit for audit. Gate semantics unchanged: P0A set in
+# check_coverage is untouched, true P0a alarms still clear per-hit,
+# and _downgrade_guard shapes (redline/material/star duties) can
+# never be downgraded. Labelled covA-D regression: 0 true downgrades.
+DOWNGRADE_CATEGORY = "降级背景"
+
+# true-hit guard: never downgrade/drop these shapes
+def _downgrade_guard(cat,kw,t,ctx=''):
+    if re.search(r'不接受联合体|不得分包|不得转包|不允许分包|不得将合同分包|未被列入|不得参加|专门面向[^。；]{0,20}资格|本项目专门面向|以联合体形式参加|直接控股|控股股东|控股、管理关系|不存在控股|控股关联|声明函|须在《|提供《|组成联合体或者允许',t): return True
+    if re.search(r'需提供|须提供|应提供|应提交|须提交|证明材料|业绩证明|标（▲）项|▲项技术参数|承诺书|承诺函|书面声明|查询截图|拟分包项目情况表|不得再次分包|应分别填写|提供资信证明|视为无效业绩|违背[^。；]{0,16}承诺|视为失信|虚假(?!、恶意投诉)|恶意串通|服务全部由|佐证材料|应当对[^。；]{0,24}报价给予|组成的联合体|可以分包履行的具体内容|供应商存在失信记录|不良信用记录|检测报告|附[^。；]{0,16}协议书',t): return True
+    if re.search(r'(?:投标人|供应商)(?:应|须(?!知)|必须|不得)[^。；]{0,40}(?:提供|提交|具备|参加|分包|转包|串通|行贿)',t): return True
+    if re.search(r'[★▲][^。；]{0,60}(?:须|应|必须|不得|提供|不低于|不超过|不少于)',t): return True
+    if re.search(r'(?:无效投标|投标无效|否决投标|废标)[^。；]{0,20}(?:情形|处理|的|，|。|$)',t) and re.search(r'下列|以下|出现|存在|未|不|虚假|串通',t): return True
+    return False
+
+def downgrade_reason(cat, kw, line, prev_line='', nxt_line=''):
+    t=_norm(line); ctx=_norm(prev_line)+'|'+_norm(nxt_line)
+    if re.search(r'每有一项得\s*\d+(?:\.\d+)?\s*分[^。；]{0,20}最高得|业绩得\s*\d+\s*分，本项最高得',t):
+        return '评分描述'
+    if re.search(r'本表所指的控股|直接控股股东[:：]是指|分包人[:：]是指',t): return '定义说明'
+    if _downgrade_guard(cat,kw,t,ctx): return None
+    # context-window types: surrounding lines identify the section.
+    # Tightened on labelled covA-D with reconstructed context: broad
+    # section keywords alone downgraded true hits (失信 enumeration
+    # items, 业绩 requirement continuations, 承诺书 lines), so each
+    # rule also requires a fragment/label shape on the line itself.
+    if re.search(r'落实政府采购政策|中小企业|小微企业|预留份额|扶持政策',ctx) \
+            and re.search(r'参加评审（如本项目接受联合体或允许分包）',t) \
+            and not re.search(r'拟进行分包|拟分包|给予[^。；]{0,16}报价',t):
+        return '上下文:政策背景'
+    if re.search(r'评分标准|评分办法|评审因素|评分细则|综合评分|主观分|客观分',ctx) \
+            and (re.search(r'得分|分值|满分|不得分|负偏离|主观分|客观分',t)
+                 or (len(t) <= 20 and re.search(r'资质等级|业绩|信誉',t)
+                     and re.search(r'得\s*\d+\s*分|满分',ctx))) \
+            and not re.search(r'须|必须|不得参加|无效|的要求',t):
+        return '上下文:评分描述'
+    if re.search(r'附件|格式|一览表|情况表|声明函|承诺函|授权委托书',ctx) \
+            and re.search(r'名称|签字|盖章|日期|分包项|资质等级|项目负责人|联合体主办方|成员',t) \
+            and not re.search(r'须|必须|不得|无效|承诺书|声明函|具备[^。；]{0,16}资格要求',t):
+        return '上下文:表单残留'
+    # dishonesty-list continuation fragment: the duty （未被信用中国/
+    # 政府采购网列入...) starts on the prev line; this line only
+    # continues the list. Enumeration items / 对列入 / 查询渠道 /
+    # 投标无效 consequence lines are true hits and stay.
+    # NOTE: 失信-list continuation downgrade was removed in round16
+    # fresh validation: the same continuation shape is labelled
+    # true in other documents (23% of downgraded fresh sample was
+    # true, mostly 名单碎行/政策背景） -- redline priority keeps it.
+    if re.search(r'目录|附件\d',ctx) and len(t)<=30 \
+            and not re.search(r'须|必须|不得|无效|提供|资格要求',t) \
+            and not re.search(r'（1）|\(1\)|应提供|具有独立|未被',ctx):
+        return '上下文:标题目录'
+    # line-shape types (P0a weak keywords in non-duty shapes)
+    if kw in ('联合体','分包') and re.search(r'视同(?:小微|中小)企业|价格.{0,6}扣除',t) \
+            and not re.search(r'专门面向|预留份额|合同份额|分包意向|联合协议',t):
+        return '政策背景'
+    if kw in ('联合体','分包') and re.search(r'牵头人，?$|组成一个联合体|联合体各方均应为乙方|联合体主办方|分包项',t):
+        return '定义/表单'
+    if re.search(r'企业资质等级\s*项目负责人|分包项\s*分包企|资质等级证书编号|统一社会信用代码\s*注册资本',t): return '表单残留'
+    if re.search(r'实质性响应.{0,12}最后报价',t): return '程序叙述'
+    if re.search(r'严重失信主体开展联合惩戒|失信联合惩戒|备忘录',t): return '政策背景'
+    if re.search(r'保证金的有效期相应延长|退还和不予退还[^。；]{0,20}规定',t): return '程序叙述'
+    if re.search(r'出让出租资格、资质证书供他人投标',t): return None  # redline enumeration, keep
+    if kw=='资质' and re.search(r'能力或资质而给甲方造成的全部损失',t): return '碎行'
+    if kw=='业绩' and re.search(r'业绩[^。；]{0,30}(?:得\s*\d|满分|评分|主观分|客观分)|每有一项[^。；]{0,16}业绩|每有一项得\s*\d+\s*分',t): return '评分描述'
+    if kw=='失信' and '列入' not in t and re.search(r'(?:名单|记录名单)[；;。]?\s*$',t) \
+            and not re.search(r'不得|禁止|无效|拒绝|承诺|声明|截图|不符合|投标人|供应商',t): return '名单碎行'
+    if re.search(r'^(?:[一二三四五六七八九十]+、)?(?:无效投标情形|废标条件|附件[:：]废标条件)\s*$',t): return '标题目录'
+    # scoring rubric / deduction tiers (material duty itself is elsewhere)
+    if re.search(r'(?:企业资质\s*\d+\s*分|资质认证\s*\d|得\s*\d+(?:\.\d+)?\s*分|最高得\s*\d+\s*分|每有一项[^。；]{0,16}扣\s*[\d.]+\s*分|负偏离扣|综合评审|有效的类似项目业)',t) and not re.search(r'★[^。；]{0,20}须|证明材料[^。；]{0,12}须',t):
+        return '评分描述'
+    if re.search(r'(?:劣于[^。；]{0,12}为负偏离|偏离简述|本表所指的控股|直接控股股东[:：]是指|分包人[:：]是指|加注[“\"]?★|带[“\"]?★[”\"]?条款|具有相应资质的法人。?$)',t): return '定义说明'
+    if re.search(r'(?:质疑应当由组成联合体|无效质疑|应当启动异常低价[^。；]{0,16}审查程序|出现下列情形[^。；]{0,24}启动异常低价|不得参加[^。；]{0,24}(?:宴请|评审活动|娱乐活动)|工作人员不得参加[^。；]{0,14}本机构|磋商小组对资格性审查合格|查询有关信用记录|情形见附注|磋商截止时间结束后[^。；]{0,30}实质性响应)',t): return '程序叙述'
+    if re.search(r'(?:履历\s*业绩|认联合体(?:的)?牵头人|本公司（联合体）参加|如为联合体，则应填写|^(?:非联合体|为联合体。|分包企)\s*$|资质名称\s*等级\s*发证机关|是否退还响应文件)',t): return '表单残留'
+    if re.search(r'(?:树立正确的[^。]{0,70}信誉|介绍业绩等|积极扩大联合|联合体各方均为中小企业|违法失信经营后将自愿接受)',t): return '政策背景'
+    if re.search(r'(?:拒收货物|拒收、被退件|被拒绝接收[:：]\s*$)',t): return '合同/程序'
+    # contract-execution lines hitting qualification keywords
+    if re.search(r'(?:分包工程[^。；]{0,24}连带责任|承包人应向监理人提交分包|承包人应[^。；]{0,30}通知发包人，并提交暂估价|违法分包，并在缺陷责任期|向甲方提供与本项目服务有关的资料|交由有相\s*应资质的单位|先进个人否决权)',t): return '合同执行'
+    # context: bare qualification heading with no duty items in the
+    # window (form-section tail / TOC) downgrades; a heading whose
+    # next line starts the duty enumeration stays P0a per-hit.
+    if re.match(r'^(?:\d+(?:[-.\d]*)?\s*)?(?:本项目的特定资格要求|其他特定资格要求|特定资格要求|申请人的资格要求|资格要求)\s*$', t) \
+            and ctx.strip('|') \
+            and not re.search(r'（1）|\(1\)|须|应提供|具有|未被|不得|提供', ctx):
+        return '上下文:标题目录'
+    if re.search(r'(?:投诉人有下列行为之一的，属于虚假、恶意投诉|提交发布与投标活动相关的资质|否则采购人或者采购代理机构不予受理|不得参加对该项目重新|资格要求以本文件[^。；]{0,24}为准|被依法取消相关资质|注[:：]如本项目接受联合体|工商行政管理机关吊销|项目管理机构（含[^）]*资格与业绩）|联合体中的一方或者多方共|联合体成交的，联合体牵头人|纠正这些偏离将影响)',t): return '程序/政策'
+    return None
+
+
 PRIORITY = ["废标判决", "资格门槛", "实质性标记", "承诺声明", "电子投标",
             "证明材料", "时间节点", "评分", "程序救济", "合同商务",
-            "判决动词"]
+            "判决动词", DOWNGRADE_CATEGORY]
 
 
 def scan(text: str, raw_mode: bool = False) -> list[dict]:
     hits = []
     dropped = {}
+    downgraded = {}
     location = "?"
     lines = text.splitlines()
     for i, raw_line in enumerate(lines):
@@ -321,6 +427,12 @@ def scan(text: str, raw_mode: bool = False) -> list[dict]:
         own = _norm(line)
         nxt_raw = lines[i + 1] if i + 1 < len(lines) else ""
         nxt = nxt_raw if raw_mode else MARKER.sub("", nxt_raw)
+        # round16 context window: prev/next line identify the section
+        # (policy/scoring/form/TOC) for downgrade decisions; kept on
+        # the hit so the disposition is auditable without reopening
+        # the tender at that line.
+        prev_raw = lines[i - 1] if i > 0 else ""
+        prev = prev_raw if raw_mode else MARKER.sub("", prev_raw)
         joined = own + _norm(nxt)
         if len(own) < 2:
             continue
@@ -339,16 +451,36 @@ def scan(text: str, raw_mode: bool = False) -> list[dict]:
                     dropped[r] = dropped.get(r, 0) + 1
                     continue
                 matched = kept
-            hits.append({
+            # round16: P0a background shapes downgrade to 降级背景
+            # (retained, summary-clearable), never dropped. Only
+            # when every kept keyword of this category downgrades;
+            # one true-shape keyword keeps the category P0a.
+            eff_cat, dg_reason = cat, None
+            if not raw_mode and cat in ("废标判决", "资格门槛",
+                                        "实质性标记"):
+                reasons = [downgrade_reason(cat, w, line, prev, nxt)
+                           for w in matched]
+                if reasons and all(reasons):
+                    eff_cat, dg_reason = DOWNGRADE_CATEGORY, reasons[0]
+                    downgraded[dg_reason] = \
+                        downgraded.get(dg_reason, 0) + 1
+            hit = {
                 "id": f"H{len(hits)+1:04d}",
-                "category": cat,
+                "category": eff_cat,
                 "keyword": matched[0],
                 "keywords": matched,
                 "location": location,
                 "line": i + 1,
                 "text": line.strip()[:1000],
-            })
+                "context_prev": prev.strip()[:200],
+                "context_next": nxt.strip()[:200],
+            }
+            if dg_reason:
+                hit["downgraded_from"] = cat
+                hit["downgrade_reason"] = dg_reason
+            hits.append(hit)
     scan.dropped = dropped
+    scan.downgraded = downgraded
     if raw_mode:
         return hits
     # cluster same-line multi-category hits into one disposition unit;
@@ -368,6 +500,11 @@ def scan(text: str, raw_mode: bool = False) -> list[dict]:
         head["keywords_all"] = [w for h in grp for w in h["keywords"]]
         head["keywords_by_cat"] = {h["category"]: h["keywords"]
                                    for h in grp}
+        dg = [h for h in grp if h.get("downgrade_reason")]
+        if dg:
+            head["downgraded_from"] = [h["downgraded_from"] for h in dg]
+            head["downgrade_reason"] = [h["downgrade_reason"]
+                                        for h in dg]
         clustered.append(head)
     seen, folded = {}, []
     for h in clustered:
@@ -390,7 +527,7 @@ def main() -> int:
     args = ap.parse_args()
     text = read_input(args.file)
     hits = scan(text, raw_mode=args.raw)
-    payload = {"source": args.file, "total": len(hits), "dropped": getattr(scan, "dropped", {}), "hits": hits}
+    payload = {"source": args.file, "total": len(hits), "dropped": getattr(scan, "dropped", {}), "downgraded": getattr(scan, "downgraded", {}), "hits": hits}
     out = json.dumps(payload, ensure_ascii=False, indent=1)
     if args.out:
         Path(args.out).write_text(out, encoding="utf-8")

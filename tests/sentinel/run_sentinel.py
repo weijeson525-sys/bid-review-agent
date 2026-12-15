@@ -43,6 +43,24 @@ CASES = [
     ("paired_eval.py", "paired-cluster.json", 0),      # 按文件cluster CI不崩
     # round15 B路 右列分值评分表车道
     ("score_matrix.py", "scorecol-good.txt", 0),       # 右列0-X分值定稿
+    # round16 日期链证书覆盖/届满变体
+    ("check_date_chain.py",
+     ["date-chain-cert-bad.txt", "--tender", "date-chain-cert-tender.txt"], 2),
+    ("check_date_chain.py",
+     ["date-chain-cert-good.txt", "--tender", "date-chain-cert-tender.txt"], 0),
+    ("check_date_chain.py", "date-chain-expiry-variant.txt", 2),
+    ("check_date_chain.py",
+     ["date-chain-example-bad.txt", "--tender",
+      "date-chain-example-tender.txt"], 2),
+    # round16 coverage downgrade: summary clears 降级背景 only,
+    # P0a true alarm still per-hit (gate semantics unchanged)
+    ("check_coverage.py", ["coverage-downgrade-hits.json",
+                           "coverage-downgrade-summary-only.md"], 2),
+    ("check_coverage.py", ["coverage-downgrade-hits.json",
+                           "coverage-downgrade-good.md"], 0),
+    # round16 C: mid-column score lane + F180 type-mismatch flag
+    ("score_matrix.py", "scorecol-midcol.txt", 0),
+    ("vote_merge.py", ["vote-type-a.json", "vote-type-b.json"], 2),
 ]
 
 
