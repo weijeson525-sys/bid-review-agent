@@ -76,9 +76,10 @@ check("numbered clauses never merge",
 check("info labels grade P2",
       all(c["grade"] == "P2" for c in clauses
           if c["text"].startswith(("项目编号：", "采购人：", "项目预算："))))
-check("scoring method grades P2",
-      any("综合评分法" in t and by_text[t]["grade"] == "P2"
-          for t in texts))
+check("scoring method filtered or P2 (round14 subject filter)",
+      not any("综合评分法" in t for t in texts)
+      or any("综合评分法" in t and by_text[t]["grade"] == "P2"
+             for t in texts))
 check("form-only clauses grade P2",
       any("装订并密封" in t and by_text[t]["grade"] == "P2"
           for t in texts)

@@ -169,6 +169,110 @@ def main():
             if len(longs[i]) == len(longs[j]) and \
                sum(1 for x, y in zip(longs[i], longs[j]) if x != y) == 1:
                 flag(f"长编号一位之差: {longs[i]} vs {longs[j]}")
+
+    # round14 counting lane: per-post/per-hall/per-zone item counts vs
+    # claimed total (90-mine referee: counting combined 3/7 vs bare
+    # 6/7; deterministic sum is exactly what the model lane misses).
+    # Units are countable nouns only; money/percent/months excluded.
+    _CU = r"(人|名|台|组|套|件|场|项|个|份)"
+    _claimed = re.compile(
+        r"(?:总人数|总数量|总清单[^，。；]{0,6}汇总数量|汇总数量|"
+        r"设备合计|人员合计|班次[^，。；]{0,6}合计|培训共|共计|合计|总计)"
+        r"[^0-9，。；]{0,8}(\d+)\s*" + _CU)
+    _item = re.compile(r"(\d+)\s*" + _CU)
+    def _count_items(text, unit, claimed_span=None):
+        vals = []
+        for mm in _item.finditer(text):
+            if mm.group(2) != unit:
+                continue
+            if claimed_span and claimed_span[0] <= mm.start() < claimed_span[1]:
+                continue
+            # skip ranges/years/percent-like and 每X/不少于 thresholds
+            pre = text[max(0, mm.start() - 6):mm.start()]
+            if re.search(r"每|不少于|不低于|至少|最多|不超过|第$", pre):
+                continue
+            vals.append(int(mm.group(1)))
+        return vals
+    _seen_count = set()
+    def _count_flag(items, claimed, unit, ev):
+        if len(items) >= 2 and sum(items) != claimed:
+            key = (tuple(items), claimed, unit)
+            if key in _seen_count:
+                return
+            _seen_count.add(key)
+            flag(f"计数合计不符: 分项{items}{unit}合计{sum(items)} != 声称总数{claimed}{unit} 证据 {ev[:90]}")
+    # (a) inline enumeration in one sentence: A3人、B4人...共计10人
+    for ln in lines:
+        pos = 0
+        for cm in _claimed.finditer(ln):
+            seg = ln[pos:cm.start()]
+            pos = cm.end()
+            items = _count_items(seg, cm.group(2))
+            if re.search(r"展厅|分区|区域", seg) and "总" not in seg \
+                    and len(items) < 3:
+                continue  # hall subtotal, handled as item in (b)
+            _count_flag(items, int(cm.group(1)), cm.group(2), ln)
+    # (b) multi-line enumeration then claimed total within next lines:
+    # 序厅：3台 / 常设展厅：8台 / ... / 设备合计19台；
+    # 第一展厅合计12组 ... 展柜总数量：49组
+    for idx, ln in enumerate(lines):
+        cm = _claimed.search(ln)
+        if not cm or not re.search(r"总|合计|共计|汇总", ln[:cm.end()]):
+            continue
+        if re.search(r"展厅|分区", ln[:cm.start()]) and "总" not in ln:
+            continue  # subtotal line itself
+        unit = cm.group(2)
+        items = []
+        for prev in lines[max(0, idx - 10):idx]:
+            # item line: label + count, or hall subtotal line
+            im = re.search(r"(?:合计|共计)\s*(\d+)\s*" + unit, prev) or \
+                re.search(r"(\d+)\s*" + unit, prev)
+            if im and re.search(r"[:：]|展厅|分区|班次|厅|区|岗|人员|培训", prev):
+                if re.search(r"总人数|总数量|汇总", prev):
+                    continue
+                items.append(int(im.group(1)))
+            elif prev.strip() == "":
+                continue
+        # only the trailing run of item lines counts; require >=3 for
+        # multi-line (2-item windows false-positive on prose)
+        if len(items) >= 3:
+            _count_flag(items[-8:], int(cm.group(1)), unit, ln)
+    # (c) claimed total before enumeration: 配置机组8台。古生物展厅配置
+    # 2台，植物展厅2台，动物展厅2台，综合展厅1台 (sum 7 != 8)
+    for idx, ln in enumerate(lines):
+        cm = re.search(r"(?:配置|总计|总数量|总人数)[^0-9，。；]{0,10}(\d+)\s*" + _CU, ln)
+        if not cm:
+            continue
+        rest = ln[cm.end():].lstrip("。；; ")
+        if "。" not in rest and idx + 1 < len(lines):
+            rest += lines[idx + 1]
+        items = _count_items(rest.split("。")[0], cm.group(2))
+        # enumeration must look like per-hall/per-zone allocation
+        if len(items) >= 3 and re.search(r"展厅|分区|厅|区", rest):
+            _count_flag(items, int(cm.group(1)), cm.group(2), ln)
+    # (d) roster: numbered post lines (explicit 共N名 or person names
+    # after colon) vs 项目团队总人数N人
+    for idx, ln in enumerate(lines):
+        tm = re.search(r"(?:项目团队|团队|项目组)总人数[：:\s]*(\d+)\s*人", ln)
+        if not tm:
+            continue
+        counts = []
+        for prev in lines[max(0, idx - 14):idx]:
+            pm = re.match(r"\s*\d+[.、]\s*[^：:]{2,24}(?:人员|负责人|管理人员|工程师|员)[：:](.*)", prev)
+            if not pm:
+                continue
+            body = pm.group(1)
+            em = re.search(r"共\s*(\d+)\s*[名个人]", body)
+            if em:
+                counts.append(int(em.group(1)))
+            else:
+                head = re.split(r"[，。；;]", body)[0]
+                names = [x for x in re.split(r"[、，,]", head)
+                         if re.fullmatch(r"[\u4e00-\u9fff]{2,4}", x.strip())]
+                counts.append(len(names) if names else 1)
+        if len(counts) >= 4:
+            _count_flag(counts, int(tm.group(1)), "人", ln)
+
     print(f"consistency issues: {bad}")
     return 2 if bad else 0
 if __name__ == "__main__": sys.exit(main())

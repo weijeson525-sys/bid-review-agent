@@ -403,6 +403,238 @@ def _segments(tender):
     return segs
 
 
+# round14 clause subject filter: derive_clauses on 23 real tenders
+# produced 472 clauses/doc with 51.5% noise (200-clause pool-labelled
+# sample: purchaser/agent/committee procedure, scoring description,
+# definitions, form residue, policy background). Filter by obligation
+# subject: a clause survives if a bidder-side subject （投标人/供应商/
+# 承包人/乙方/中标人...) carries an obligation verb in the same
+# segment, or it carries a red-line/star/numeric duty. Hard drops run
+# first for procedure/policy/form text even when guard words appear
+# （磋商小组排序、价格扣除政策、授权委托书占位）, with a material-duty
+# exemption （须提供/须附...声明函/证明） so scoring clauses that impose
+# a submission duty survive. Obligation verbs are boundary-guarded
+# against substring traps: 负责人/响应/不得分包/不承担责任/提供的联系方式.
+_BIDDER_SUBJ = r'(?:投标人|供应商|承包人|乙方|中标人|中标供应商|响应供应商|服务商|我公司|本公司|我方|联合体各方|分包企业)'
+_OBLIG_VERB = (r'(?:应当|应(?![用答急对变])|须|必须|不得|禁止|承担|提供(?!的)|'
+               r'提交(?!的)|缴纳|交纳|保证|承诺|负责(?!人)|填写|盖章|加盖|'
+               r'签字|签章|报价|参加|具备|履行|完成|支付|出具|上传|解密|'
+               r'摆放|提出|同意|按照|遵守|接受|保修|派人|告知|签订|签约|填写|声明)')
+_OTHER_SUBJ = (r'(?:采购人|采购代理机构|代理机构|招标人|发包人|甲方|'
+               r'评标委员会|磋商小组|评审小组|评审专家|监理人|采购中心|'
+               r'财政部门|采购单位|建设单位)')
+
+
+def _clause_keep_guard(t):
+    if re.search(r'[★▲]', t):
+        return True
+    for seg in re.split(r'[，。；;]', t):
+        for m in re.finditer(_BIDDER_SUBJ, seg):
+            if seg[max(0, m.start() - 2):m.start()] == '潜在':
+                continue
+            # bidder as object: 采购人不得向供应商索要 / 向乙方提供
+            if re.search(r'(?:向|对|给|为|要求|通知|告知|退还.{0,8}的)$',
+                         seg[:m.start()]):
+                continue
+            if m.start() > 0 and re.search(_OTHER_SUBJ, seg[:m.start()]) \
+                    and not re.search(
+                        r'(?:供应商|投标人|乙方|承包人|中标人)'
+                        r'[^，。；]{0,6}(?:应|须|必须|不得)', seg[m.start():]):
+                continue
+            window = seg[m.end():m.end() + 45]
+            for om in re.finditer(_OBLIG_VERB, window):
+                if window[max(0, om.start() - 1):om.start()] in ('不', '无'):
+                    continue
+                if re.search(_OTHER_SUBJ, window[:om.start()]):
+                    continue
+                return True
+    # subject carryover across segments: 承包人更换设备的，应报监理人批准 /
+    # 成交供应商放弃成交，应当承担法律责任 (obligation in next segment,
+    # no other subject acting before the obligation verb)
+    for m in re.finditer(_BIDDER_SUBJ, t):
+        if t[max(0, m.start() - 2):m.start()] == '潜在':
+            continue
+        window = t[m.end():m.end() + 60]
+        for om in re.finditer(_OBLIG_VERB, window):
+            if window[max(0, om.start() - 1):om.start()] in ('不', '无'):
+                continue
+            if re.search(_OTHER_SUBJ, window[:om.start()]):
+                continue
+            if om.start() > 12 and '，' in window[:om.start()] \
+                    and not re.search(r'(?:的|后|时|放弃|更换|未|不|如|若)'
+                                      r'[^，。；]{0,8}，$', window[:om.start() + 1]):
+                continue
+            return True
+    if re.search(r'须经[^。；]{0,12}书面批准|须取得[^。；]{0,12}书面批准|'
+                 r'未经[^。；]{0,12}书面同意不得|不得(?:擅自|随意更换)|'
+                 r'采购人有权解除合同[^。；]{0,20}(?:责任|处理|损失)|'
+                 r'(?:转包|分包|虚假|违约)[^。；]{0,30}解除合同|须承担违约责任', t):
+        return True
+    if re.search(r'要求投标人[^。；]{0,30}(?:澄清|确认|说明|补正)|投标人不确认|'
+                 r'供应商代表[^。；]{0,40}应当场提出|不得向[^。；]{0,30}行贿|'
+                 r'不得参加投标|未按合同要求提供服务|提供[^。；]{0,30}声明函|'
+                 r'郑重声明[^。；]{0,60}符合|选派[^。；]{0,20}工作人员承担|'
+                 r'均须填写|法律后果由我方承担|提出书面异议|'
+                 r'供应商与采购人应当|签订[^。；]{0,16}合同[^。；]{0,16}\d+日内|'
+                 r'试图影响[^。；]{0,30}报价被拒绝|提供[^。；]{0,24}(?:财务报告|证明文件|证明材料)|'
+                 r'应在开标时及时声明|截止时间后上传|拒绝接收[^。；]{0,12}响应文件|'
+                 r'联合体各方共同|连带的和各自的法律责任|'
+                 r'经所有参与磋商供应商', t):
+        return True
+    if re.search(r'须使用经|必须事先经.{0,12}书面同意|不得对[^。；]{0,16}造成损害|'
+                 r'应确保清晰|项目应按照[^。；]{0,40}完成|恶意串通|虚假和恶意质疑|'
+                 r'可在[^。；]{0,16}工作日内提出|提出并附[^。；]{0,8}证据|'
+                 r'甲方应及时告知乙方|不接受供应商在开标后|开标后提出的优惠|'
+                 r'双方应遵照执行|不得以任何理由', t):
+        return True
+    if re.search(r'不得(?:加盖|转让|分包|私拉|披露|涂改|行间插字)|'
+                 r'禁止.{0,12}(?:转让|分包|作业)|合同当事人应在|'
+                 r'双方应.{0,20}尽快达成|乙方[^。；]{0,20}(?:拖延|违约)|'
+                 r'我公司[^。；]{0,20}接受|承担[^。；]{0,12}赔偿责任|'
+                 r'偏离应当符合', t):
+        return True
+    if re.search(r'(?:投标|响应)(?:文件)?(?:无效|被否决)|无效响应处理|'
+                 r'取消.{0,6}资格|否决投标|未实质性响应', t):
+        return True
+    if re.search(r'(?:保证金|违约金|质保金|付款|支付|工期|限价|税率|保修|质保)'
+                 r'[^。；]{0,24}\d+(?:\.\d+)?\s*(?:%|％|元|天|日|年|个月)', t) \
+            and not re.search(r'退还|扣除|参加评审|不收取|[:：]\s*[/_＊*]', t):
+        return True
+    if re.search(r'不同供应商委托同一|同一单位或者个人办理', t):
+        return True
+    return False
+
+
+def _is_noise_clause(t):
+    """True = no bidder-side judgeable obligation; drop from T-clauses."""
+    if re.search(r'磋商小组|评标委员会|评审专家|评审小组|评审委员会', t) \
+            and not re.search(r'须提供|应提供|须附|双方应遵照|签字确认后', t) \
+            and (not re.search(_BIDDER_SUBJ + r'[^。；]{0,20}' + _OBLIG_VERB, t)
+                 or re.search(r'(?:磋商小组|评标委员会|评审委员会)[^。；]{0,24}'
+                              r'(?:审查|确定|处理|告知|评价|评审|进行)', t)):
+        return True
+    if re.search(r'(?:采购人|代理机构|招标人)[^。；]{0,12}不承担(?:任何)?责任', t) \
+            and not re.search(r'(?:供应商|投标人|乙方|承包人)(?:应|须|必须)'
+                              r'[^。；]{0,12}(?:承担|提供|提交)', t) \
+            and not re.search(r'上传|扫描件|应确保清晰|自行承担|及时声明|应在开标时', t):
+        return True
+    if re.search(r'(?:作出答复|答复的内容|不予受理|无效质疑)', t) \
+            and not re.search(r'投标人应在|供应商应|投标人应', t):
+        return True
+    if not re.search(r'须提供|应提供|须附|应提交|须提交|提供《|提交《', t):
+        for pat in [
+                r'中止采购活动|重新组织采购|确定中标候选人|确定成交供应商|'
+                r'评审办法[:：]见|综合评分法时|得分最高|磋商小组逐家|逐家研究',
+                r'对乙方提出的.{0,30}应予以重视|甲方承担由此造成的后果',
+                r'甲方有权对乙方|甲方有权.{0,30}(?:提出建议|通知乙方)',
+                r'投诉人.{0,20}提交投诉书',
+                r'响应无效的认定，必须经',
+                r'向乙方提供施工所需',
+                r'已悉知|悉知并及时关注|放弃提出含糊',
+                r'要求供应商同意延长有效期|要求供应商以联合体形式参加',
+                r'以.{0,30}栏上传的作为认定依据|统一收取.{0,20}提交磋商小组',
+                r'供应商名称（[^）]*）：?\s*$|投标人（名称）：（公章）',
+                r'保证责任亦解除|解除我方保证责任',
+                r'(?:以下三种方式|以下第\d+种方式|的方式[^。；]{0,20}有以下)[:：]?\s*$',
+                r'按通用条款执行|均有说明$|应运而生|本着.{0,16}宗旨|'
+                r'联系方式为各自.{0,12}送达地址|无具体质疑事项|'
+                r'履约保证金[:：]?不收取|视同小微企业|视同为小型|'
+                r'有疑问的，可以向.{0,12}提出询问|实质性变动的内容，须经采购人|'
+                r'供应商名称：（全称并加盖公章）日期|甲乙双方可对本合同的条款进行变更|'
+                r'验收工作组.{0,16}应成立验收工作组|鼓励.{0,30}组成联合体报价|'
+                r'审定人：|审核人：|编制人：|词语含义与.{0,20}含义相同|'
+                r'专门面向中小企业采购|融资贷款服务|可凭中标通知书.{0,30}申请办理|'
+                r'违约责任.{0,16}按《中华人民共和国民法典》|电子版密封袋|'
+                r'招标人将把合同授予|应按要求或给定格式选择填报|'
+                r'准备试车记录，发包人|订立本合同$|授权自开标之日起生效|'
+                r'采购组织单位应当书面告知|联合体：指|本授权委托书声明|'
+                r'包名称：.{0,60}预算金额|意见作为验收书的参考|'
+                r'是否属于.{0,20}见《|划分标准所属行业|计量单位应使用|'
+                r'可不再重复提交|报价为人民币\*元|包含\*个包件|'
+                r'质保期自验收合格之日起个月|合同附件为本合同不可分割|'
+                r'可以在专用合同条款中约定.{0,24}违约金|'
+                r'属于提供虚假材料谋取成交的行为|'
+                r'^\d+\.磋商响应文件的签署及规定$|^\d+\.响应文件提交截止时间$|'
+                r'审查响应文件是否符合采购文件要求，进行资格性审查|'
+                r'缺漏项部分的报价按照其他投标人|单价合同中的总价项目按月进行支付|'
+                r'所签订的合同不得对.{0,30}作实质性修改',
+        ]:
+            if re.search(pat, t):
+                return True
+        if re.search(r'_{3,}', t) and not re.search(
+                r'虚假|承诺不实|不得|予以处理|声明函|郑重声明', t):
+            return True
+    if re.search(r'偏离应当符合|告知采购人.{0,30}违法违规', t):
+        return False
+    if re.search(r'给予[^。；]{0,20}%[^。；]{0,12}扣除|价格扣除|'
+                 r'用扣除后的价格参加评审', t) \
+            and not re.search(r'须提供|应提供|提供《|声明函', t):
+        return True
+    if re.search(r'项目基本情况项目编号|获取采购文件时间|采购文件时间：', t):
+        return True
+    if re.search(r'政策告知函|融资政策|政策宣传|宣传政府采购|信用贷款政策', t) \
+            and not re.search(r'须提供|应提供|提交', t):
+        return True
+    if re.search(r'郑重声明如下|自愿作出以下承诺|郑重声明及承诺|'
+                 r'声明如下：|承诺：$', t) \
+            and not re.search(r'全部由|承接|制造|不得|保证|承担', t):
+        return True
+    if _clause_keep_guard(t):
+        return False
+    for pat in [
+            r'^(?:\d+(?:\.\d+)*)?(?:采购人|采购代理机构|代理机构|招标人|'
+            r'发包人|甲方|监理人|采购中心|财政部门|采购单位)',
+            _OTHER_SUBJ + r'[^。；]{0,30}(?:应当|应|须|不得|有权|负责|将|可以|'
+            r'可根据|组织|确定|答复|通知|公告|受理|退还|组建|组成|审查|'
+            r'评审|推荐|排序|宣布|拒绝|提供施工|重视|采取有效措施|'
+            r'作出决定|批准|重新组织|中止)',
+            r'得分(?![包])|加\d+(?:\.\d+)?分|最多\d|满分\d|不得分(?![包])|'
+            r'评审因素|评分标准|综合评分法|据实打分|分值对|评审后|得分最高|'
+            r'得\d+(?:\.\d+)?[-~]\d+分|组成一般|基本完整、合理',
+            r'确定成交|确定中标|中标候选人|成交供应商的|排序第一|'
+            r'重新组织采购|中止采购|重新评审|组织评标|废标的权利|应予废标',
+            r'提交至.{0,20}人民法院|协商一致|争议提交|合同各方应通过友好协商',
+            r'是指|定义$|视为本合同的组成部分|执行合同通用条款|'
+            r'遵循合同条款|合同组成',
+            r'_{3,}|\*{3,}|[:：]\s*/\s*$|金额为：/|约定：\s*$',
+            r'响应文件格式|投标文件格式|磋商须知正文|总则\d*\.?定义|'
+            r'注意事项\d*\.?本项目不收取|不收取标书费',
+            r'项目名称：\s*$|采购项目名称：\s*$|供应商名称（[^）]*）：?\s*$|'
+            r'投标人（名称）|包号：\s*$|相关企业.{0,20}情况如下',
+            r'(?:下列情形|以下三种方式|以下第\d+种方式|如下|要求为|'
+            r'规定报价|需提供地资料|资格要求|满足的资格要求|如下:)[:：]?\s*$',
+            r'[:：]\s*$',
+            r'验收合格后.{0,20}签字盖章',
+            r'甲方有权对乙方|甲方有权.{0,30}(?:建议|意见|通知乙方)',
+            r'投诉人.{0,20}提交投诉书|投诉程序',
+            r'合同履行期限[:：]|合同价格的确定|市场价格波动.{0,30}约定|'
+            r'价格波动是否调整|因变更引起的价格调整应计入|'
+            r'分期付款方式的，应约定|发包人完成支付的期限',
+            r'以.{0,30}栏上传的作为认定依据|统一收取.{0,20}提交磋商小组|'
+            r'提交最后报价后',
+            r'要求供应商以联合体形式参加|接受联合体.{0,40}扣除',
+            r'保证责任亦解除|解除我方保证责任',
+            r'(?:投标检查项|备注（响应内容|项目内容具备的条件说明)(?!.*提供《)',
+            r'报价指按照|投标（响应）报价指',
+            r'^（\d+）《[^》]+》\s*$|^（\d+）合同项下需为甲方',
+            r'有效期截止之前，要求供应商同意延长|要求供应商同意延长有效期',
+            r'公告期限|成交通知书|发出成交通知|在.{0,20}媒体上公告',
+            r'向乙方提供施工所需|协调办理施工',
+            r'双方签字盖章后生效|双方不能协商|合同各方应通过友好协商',
+            r'响应无效的认定，必须经',
+            r'附有采购人.{0,20}不能接受的条款',
+            r'低于采购项目最高限价\d+%',
+            r'^[\d.]+分，最多得[\d.]+分|每项[\d.]+分，每有一项|'
+            r'评审内容全部满足评审标准得|证明其承担过.{0,40}得\d+分|'
+            r'^\d+[^。；]{2,14}0-\d+主观分|^\d+[^。；]{2,14}0-\d+客观分|'
+            r'部分投标报价（\d+分）注|报价依据：本招标文件',
+            r'^\d+\.提供假冒伪劣产品或以次充好的$|通知应载明不利物质条件',
+    ]:
+        if re.search(pat, t):
+            return True
+    return False
+
+
 def derive_clauses(tender):
     # round13 T-clause granularity governance: a parent intro
     # （以下条件：/包括：/至少包含：) absorbs its （n） enumeration /
@@ -473,6 +705,8 @@ def derive_clauses(tender):
         if len(seg) < 10 and not re.search(r"[★▲]", seg):
             continue  # short ★/▲ duties (★须提供检测报告) are kept
         if _HEADING.match(seg):  # heading-only line, no requirement
+            continue
+        if _is_noise_clause(seg):  # round14 subject filter (see above)
             continue
         seen.add(seg)
         raw.append(seg[:1400])

@@ -24,6 +24,9 @@ CASES = [
     ("check_amounts.py", "amounts-nearest.txt", 2),  # 最近邻配对
     ("check_date_chain.py", "date-chain-far.txt", 2),  # 届满差>366天
     ("vote_merge.py", ["vote-same-source.json", "vote-other.json"], 2),  # 同源一票+无绝对多数
+    # round14 counting lane
+    ("check_consistency.py", "count-sum-bad.txt", 2),   # 分区合计≠总数必报
+    ("check_consistency.py", "count-sum-good.txt", 0),  # 合计吻合不报
 ]
 
 

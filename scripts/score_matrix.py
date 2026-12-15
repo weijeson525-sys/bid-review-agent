@@ -96,6 +96,289 @@ def scoring_region(lines):
     return set(range(start, end))
 
 
+# --- round14 column-table lane -------------------------------------
+# Real-tender expansion (23 docs) showed fine-grained recall 27.6%:
+# column tables （序号/标题/评分标准/分值， 评分项目/分值/主客观分，
+# 序号/评分项/评审因素/评分说明， 评标要素/分值/评标标准，
+# 条款号/评审因素/评审标准） were systematically missed or only
+# parent rows extracted. This lane parses column position (leading
+# spaces preserved by PDF extraction), vertical-centering lead-in
+# (standard text starts before the name/score line), wrapped name
+# fragments, and parent->child expansion guarded by sub-sum == parent
+# score (tier rows 得15/12/10/8 therefore never double-count).
+def _col_clean(s): return re.sub(r'\s+','',s).strip('、，,；;：:|｜·-—')
+def _col_xoff(s): return len(s)-len(s.lstrip(' '))
+
+_COL_HEADER=re.compile(r'(评分项目|评标要素|评分项|评审因素|标题).*(分值|评分标准|评审标准|评分说明|评标标准)|(序号).*(标题|评分项|评审因素).*(分值|评分标准|评审标准|评分说明)')
+# header must be heading-like: short, no sentence punctuation
+_COL_END=re.compile(r'评标委员会全体成员签字|政府采购政策评分标准|^\s*第[一二三四五六]章[^。；]{0,20}$|拟签订的合同文本|^\s*\d+\.\s*评审方法\s*$|备注：提供相同品牌|满分\s*100\s*分\s*$')
+
+def _col_regions(lines):
+    out=[]
+    for i,l in enumerate(lines):
+        if _COL_HEADER.search(l) and len(l.strip())<70 and not re.search(r'[。；;]',l):
+            end=min(len(lines),i+420)
+            for j in range(i+5,end):
+                if _COL_END.search(lines[j]) and j>i+10:
+                    end=j+1 if '满分' in lines[j] else j; break
+            out.append((i,end))
+    # merge overlapping
+    specific=[(a,b) for a,b in out if re.search(r'标题|评分项目|评标要素|评分项',lines[a])]
+    return [(a,b) for a,b in out if (a,b) in specific
+            or not any(a<=sa<b for sa,sb in specific)]
+
+def _col_expand(parent_name,score,block,rtype='col'):
+    """parent-child expansion; only when sub-sum == parent score."""
+    text=''.join(_col_clean(l) for l in block)
+    text=re.sub(r'\[\[p\.\d+\]\]','',text)
+    text=text.replace(parent_name,'')
+    text=re.sub(r'[（(]%s\s*分[）)]'%re.escape(('%g'%score)),'',text)
+    text=re.sub(r'第\d+页共\d+页','',text)
+    text=re.sub(r'(?<!0-)[（(]\d+(?:\.\d+)?分[）)]','',text)
+    subs=[]
+    # i. (0-X分) numbered subitems (Shanghai)
+    parts=re.split(r'(?=\d+[.、])',text)
+    cand=[]
+    for p in parts:
+        m=re.search(r'（0-(\d+(?:\.\d+)?)分）',p)
+        if m and re.match(r'\d+[.、]',p):
+            name=re.sub(r'^\d+[.、]','',p[:m.start()])[:16]
+            cand.append((name,float(m.group(1))))
+    if len(cand)>=2 and abs(sum(s for _,s in cand)-score)<0.01:
+        return [(f"{parent_name}-{n}",s) for n,s in cand]
+    # ii. ①.. enumeration + 每项X分
+    m=re.search(r'每项(?:内容)?\s*(\d+(?:\.\d+)?)\s*分',text) if rtype=='seqcol' else None
+    if m:
+        per=float(m.group(1))
+        # enumeration segment: from first ① to 每项
+        seg=text[:m.start()]
+        items=re.findall(r'[①②③④⑤⑥⑦⑧⑨⑩]([^①②③④⑤⑥⑦⑧⑨⑩；;。]{2,24})',seg)
+        items=[re.sub(r'等$','',_col_clean(x)) for x in items]
+        items=[x for x in items if len(x)>=2]
+        if len(items)>=2 and abs(len(items)*per-score)<0.01:
+            return [(x,per) for x in items]
+    # ii-b. 每有一项...得X分，最高Y (样品/业绩-like within parent)
+    m=re.search(r'每有?一项[^。；]{0,20}得\s*(\d+(?:\.\d+)?)\s*分',text) if rtype=='seqcol' else None
+    if m:
+        per=float(m.group(1))
+        seg=text[:m.start()]
+        items=re.findall(r'[①②③④⑤⑥⑦⑧⑨⑩]([^①②③④⑤⑥⑦⑧⑨⑩；;。：:]{2,24})',seg)
+        items=[_col_clean(x) for x in items if len(_col_clean(x))>=2]
+        # dedupe preserving order (list repeated in standard)
+        seen=[]
+        for x in items:
+            x=re.sub(r'等$','',x)
+            hit=[y for y in seen if x in y or y in x]
+            if hit:
+                if len(x)>len(hit[0]): seen[seen.index(hit[0])]=x
+            else: seen.append(x)
+        if len(seen)>=2 and abs(len(seen)*per-score)<0.01:
+            return [(x,per) for x in seen]
+    # iii. cert lines: 已经取得...认证得X分 (Beijing 企业情况)
+    certs=re.findall(r'已经取得有效期内的([^，。；]{4,20}认证)得\s*(\d+(?:\.\d+)?)\s*分',text)
+    if len(certs)>=2 and abs(sum(float(s) for _,s in certs)-score)<0.01:
+        return [(n,float(s)) for n,s in certs]
+    # iv. numbered subitems with 得X分 each (Chengyang 技术方案/产品认证/体系认证)
+    # split by N. at sentence starts in block text
+    cand=[]
+    for p in re.split(r'(?=(?:^|。|；)\d+[.、])',text):
+        p=p.strip('。；')
+        mm=re.match(r'(\d+)[.、](.{2,240}?)得\s*(\d+(?:\.\d+)?)\s*分',p)
+        if not mm: continue
+        body=mm.group(2); sc=float(mm.group(3))
+        # cert enumeration inside: 具有A、B、C每提供一项得X分最多得Y分
+        em=re.search(r'具有(.+?)每提供一项得\s*(\d+(?:\.\d+)?)\s*分[^。]{0,12}最多得\s*(\d+(?:\.\d+)?)\s*分',p)
+        if em:
+            names=[_col_clean(x) for x in re.split(r'[、，,]',em.group(1)) if len(_col_clean(x))>=4]
+            per=float(em.group(2))
+            if names and abs(len(names)*per-float(em.group(3)))<0.01:
+                cand+=[(n,per) for n in names]; continue
+        # name: before ： or first clause, strip supplier prefixes
+        qm=re.search(r'“([^”]{2,16})”类(软件著作权登记证书)',body)
+        cm2=re.search(r'(三级及以上[^，。；]{4,20}证明|[^，。；]{4,16}认证证书)',body)
+        if qm: name=qm.group(1)+'类'+qm.group(2)
+        elif cm2 and '提供' in body[:30]: name=cm2.group(1)
+        else:
+            name=re.split(r'[：:]',body)[0]
+            name=re.sub(r'^(供应商或生产商提供|供应商提供|提供)','',name)
+            name=re.sub(r'“[^”]*”','',name)
+            name=_col_clean(name)[:20]
+        if len(name)>=2: cand.append((name,sc))
+    acc=[]
+    for n,s in cand:
+        acc.append((n,s))
+        if abs(sum(x for _,x in acc)-score)<0.01 and len(acc)>=2:
+            return [(f"{parent_name}-{n}" if not n.startswith(parent_name) else n,s) for n,s in acc]
+        if sum(x for _,x in acc)>score+0.01: break
+    # v. colon subitems: 培训方式及时间：...得2分；培训内容：...得2分；培训目标：...得1分
+    cand=[]
+    for mm in re.finditer(r'([^：:，。；]{2,14})[：:][^：:]{0,90}?得\s*(\d+(?:\.\d+)?)\s*分',text):
+        if not re.search(r'评审|标准|说明|依据|备注',mm.group(1)):
+            cand.append((_col_clean(mm.group(1)),float(mm.group(2))))
+    acc=[]
+    for n,s in cand:
+        acc.append((n,s))
+        if abs(sum(x for _,x in acc)-score)<0.01 and len(acc)>=2:
+            return [(f"{parent_name}-{n}",s) for n,s in acc]
+        if sum(x for _,x in acc)>score+0.01: break
+    return None
+
+def _parse_column(lines,pages):
+    cats=[]; items=[]; anchors=[]
+    for (a,b) in _col_regions(lines):
+        header=lines[a]
+        rows=[]  # (line, name, score, kind)
+        i=a
+        while i<b:
+            l=lines[i]; s=l.strip(); x=_col_xoff(l)
+            # A Shanghai seq row
+            m=re.match(r'^(\d+)\s+([\u4e00-\u9fff][\u4e00-\u9fff\s]{1,16}?)\s+0-(\d+(?:\.\d+)?)\s+(主观分|客观分)',l) if '评分项目' in header else None
+            if m:
+                name=_col_clean(m.group(2))
+                # name continuation next line left column fragment
+                if i+1<b:
+                    nl=lines[i+1]
+                    cm=re.match(r'^([\u4e00-\u9fff]{1,6})(?:\s{2,}|\s*$)',nl)
+                    if _col_xoff(nl)<=2 and cm:
+                        name+=_col_clean(cm.group(1))
+                rows.append([i,name,float(m.group(3)),'item','seq']); i+=1; continue
+            # D Xianyang seq + right score
+            m=re.match(r'^(\d+)\s{2,}.*?\s(\d+(?:\.\d+)?)\s*分\s*$',l) if ('标题' in header and '分值' in header) else None
+            if m and x<=2:
+                # title fragments: short lines x 3..10 around (prev up to 3, next up to 3) not standard (standard x>=9 usually longer)
+                frags=[]
+                for j in range(max(a,i-3),min(b,i+4)):
+                    if j==i: continue
+                    t=lines[j].strip(); xx=_col_xoff(lines[j])
+                    tm=re.match(r'^\s{2,8}([\u4e00-\u9fff、]{2,6})(?:\s{2,}|\s*$)',lines[j])
+                    if tm and not re.search(r'评审|标准|说明|供应商|投标人',tm.group(1)):
+                        frags.append((j,tm.group(1)))
+                # also fragment on seq line itself between seq and score? e.g. '5   方案及   ... 6分'
+                mid=re.match(r'^\d+\s+([\u4e00-\u9fff、]{2,6})\s{2,}',l)
+                parts=[]
+                for j,t in frags:
+                    if j<i: parts.append(t)
+                if mid: parts.append(mid.group(1))
+                for j,t in frags:
+                    if j>i: parts.append(t)
+                name=_col_clean(''.join(parts))
+                if name and len(name)>=2:
+                    rows.append([i,name,float(m.group(2)),'item','seqcol']); i+=1; continue
+            # parent centered header （X分）alone-ish (Xianyang) / cat rows
+            m=re.search(r'^([\u4e00-\u9fff]{2,10})[（(](\d+(?:\.\d+)?)\s*分[）)]\s*$',s)
+            if m and re.search(r'评审|报价|部分|标$',m.group(1)) and len(s)<=16:
+                rows.append([i,_col_clean(m.group(1)),float(m.group(2)),'cat','col']); i+=1; continue
+            i+=1
+        # B/E name+（X分） rows and bare-name rows: scan region lines
+        # collect candidate name lines: x in 6..20, short CJK, optional （X分） same/next line
+        j=a
+        while j<b:
+            l=lines[j]; s=l.strip(); x=_col_xoff(l)
+            m=re.match(r'^([\u4e00-\u9fff]{2,12})[（(](\d+(?:\.\d+)?)\s*分[）)]$',s)
+            m2=re.match(r'^[（(](\d+(?:\.\d+)?)\s*分[）)]',s)
+            if m and 4<=x<=22 and m.group(1) not in ('分值构成','总分','满分'):
+                name=_col_clean(m.group(1)); score=float(m.group(2))
+                kind='cat' if re.search(r'^(商务|技术|综合|价格|报价)(部分|标|评审)?$',name) else 'item'
+                if not any(r[0]==j for r in rows): rows.append([j,name,score,kind,'col'])
+                j+=1; continue
+            if m2 and x<=22 and float(m2.group(1))<100:
+                # name on previous line(s) at similar x
+                name=''
+                for k in range(j-1,max(a,j-5),-1):
+                    if re.search(r'[（(]\d+(?:\.\d+)?\s*分[）)]',lines[k]): break
+                    tm=re.match(r'^\s*(?:\d+\s+)?\s{0,22}([\u4e00-\u9fff]{2,12})(?:\s{2,}|\s*$)',lines[k])
+                    xmax=14 if float(m2.group(1))>=40 else 22
+                    if tm and _col_xoff(lines[k])>xmax: tm=None
+                    if tm and not re.search(r'评审|标准|说明|供应商|投标人|响应文件',tm.group(1)):
+                        frag=_col_clean(tm.group(1))
+                        if frag not in name and name not in frag: name=frag+name
+                        elif len(frag)>len(name): name=frag
+                        if len(name)>=4: break
+                if name:
+                    kind='cat' if re.search(r'^(商务|技术|综合|价格|报价)(部分|标|评审)?$',name) else 'item'
+                    rows.append([j-1,name,float(m2.group(1)),kind,'col'])
+                j+=1; continue
+            j+=1
+
+        if '评分项' in header and '评审因素' in header:
+            for j in range(a,b):
+                tm=re.match(r'^\s{10,20}([\u4e00-\u9fff]{3,8})(?:\s{2,}|\s*$)',lines[j])
+                if not tm: continue
+                name=_col_clean(tm.group(1))
+                if re.search(r'评审|标准|说明|供应商|响应|方案内容|根据|通过|依据|方面|编制|内容',name): continue
+                if any(abs(r[0]-j)<=2 and r[1]==name for r in rows): continue
+                # continuation fragment next line
+                if j+1<b:
+                    cm=re.match(r'^\s{10,20}([\u4e00-\u9fff]{1,3})(?:\s{2,}|\s*$)',lines[j+1])
+                    if cm and len(name)>=5: name+=_col_clean(cm.group(1))
+                if not re.search(r'(方案|制度|预案|业绩|情况|服务)$',name): continue
+                # score = max tier in surrounding block
+                blk=''.join(lines[max(a,j-4):min(b,j+5)])
+                tiers=[float(x) for x in re.findall(r'得\s*(\d+(?:\.\d+)?)\s*分',blk)]
+                if tiers and max(tiers)>=5:
+                    rows.append([j,name,max(tiers),'item','col'])
+        if '评标要素' in header:
+            for j in range(a,b):
+                # score token in column x~11-16, alone or after name token
+                m=re.match(r'^(\s{0,16}(?:[\u4e00-\u9fff]{2,6}\s+)?)(\d+(?:\.\d+)?)\s{2,}',lines[j])
+                if not m: continue
+                col=len(m.group(1))
+                if not (10<=col<=17): continue
+                score=float(m.group(2))
+                if score<=0 or score>60: continue
+                if '满分' in lines[j]: continue
+                frags=[]
+                for k in range(max(a,j-2),min(b,j+3)):
+                    tm=re.match(r'^\s{0,10}([\u4e00-\u9fff、]{1,6})(?:\s{2,}|\s*$)',lines[k])
+                    if tm and tm.group(1) not in ('技术','评审','商务','评标要素') \
+                            and not re.search(r'标准|供应商|响应',tm.group(1)):
+                        frags.append((k,tm.group(1)))
+                name=_col_clean(''.join(t_ for _,t_ in frags))
+                if len(name)>=2 and not any(r[0]==j for r in rows):
+                    rows.append([j,name,score,'item','bare'])
+        rows.sort(key=lambda r:r[0])
+        # dedupe same line/name/score; drop cat duplicates of items handled later
+        seen=set(); uniq=[]
+        for r in rows:
+            k=(r[1],r[2],r[3])
+            if k in seen: continue
+            seen.add(k); uniq.append(r)
+        rows=uniq
+        # blocks until next row
+        for idx,(ln,name,score,kind,rtype) in enumerate(rows):
+            nxt=rows[idx+1][0] if idx+1<len(rows) else b
+            if rtype in ('col','seqcol','bare'):
+                start=max(a,ln-8); end=max(ln+1,nxt-2) if idx+1<len(rows) else b
+            else:
+                start=ln; end=nxt
+            block=lines[start:end]
+            if kind=='cat':
+                cats.append({'page':pages[ln],'name':name,'score':score,'kind':'cat','line':ln})
+                # 投标报价 cat also leaf if no item with same score/name
+                if name in ('投标报价','报价','价格'):
+                    items.append({'page':pages[ln],'name':name,'score':score,'kind':'item','line':ln})
+                continue
+            subs=_col_expand(name,score,block,rtype)
+            if subs:
+                for sn,ss in subs:
+                    items.append({'page':pages[ln],'name':sn,'score':ss,'kind':'item','line':ln})
+            else:
+                items.append({'page':pages[ln],'name':name,'score':score,'kind':'item','line':ln})
+    # cat-as-leaf duplicates seq item (Xianyang 投标报价 cat + row1)
+    cseen=set(); cuniq=[]
+    for c in cats:
+        k=(c['name'],c['score'])
+        if k in cseen: continue
+        cseen.add(k); cuniq.append(c)
+    cats=cuniq
+    seen=set(); uniq=[]
+    for it in items:
+        k=(it['name'],it['score'])
+        if k in seen: continue
+        seen.add(k); uniq.append(it)
+    return cats,uniq
+
+
 def extract(text):
     raw_lines = text.splitlines()
     lines = [MARKER.sub("", ln) for ln in raw_lines]
@@ -418,6 +701,19 @@ def extract(text):
             add_cat(it["name"], it["score"], it["line"])
         else:
             leaves.append(it)
+    # round14: column lane wins when it reconciles to ~100 and the
+    # legacy lane does not, or when it is strictly finer at same sum.
+    try:
+        col_cats, col_items = _parse_column(lines, pages)
+    except Exception:
+        col_cats, col_items = [], []
+    col_sum = sum(i["score"] for i in col_items)
+    leaf_sum = sum(i["score"] for i in leaves)
+    if len(col_items) >= 5 and 90 <= col_sum <= 110 and (
+            not (90 <= leaf_sum <= 110) or len(col_items) > len(leaves)):
+        leaves = col_items
+        if abs(sum(c["score"] for c in col_cats) - col_sum) < 0.01:
+            cats = col_cats
     return anchors, cats, leaves
 
 
