@@ -1075,12 +1075,40 @@ def _wide_p2_clause(t):
     if re.search(r'(?:监理人在试车记录上签字|潜在投标人应在[^。；]{0,30}获取（下载）招标文件|投标预备会☑不召开|响应性评审标准[:：]见|实质性要求”是指|第2种方式[:：]承包人按照|检查[^。；]{0,20}密封情况|一档（\d+分）|实施方案进行评分|一个标段对应生成一个文件夹|应当及时组织工程验收|政府采购合同进行公告|更正公告一旦发布|响应文件的组成详见|基准日期[:：]|敬请谅解|合同文件构成|分包人[:：]指|分包合同价款支付的约定[:：]无|是否允许递交备选报价|磋商结束，供应商进行网上最终报价|合同适用中华人民共和国法律|条款号应与前两部分|履约担保的金额[:：]/|停止评审并向采购人|投标人不足3家的，不得开标|预付款用于承包人|评审基准价\s*$|响应文件的语言及计量单位|自行组织验收组织方式)',t): return '程序叙述'
     return None
 
+_IMPLICIT_CARRIER = re.compile(
+    r"合同专用条款第|专用合同条款|附件\s*\d+[^。；]{0,24}"
+    r"(?:表下注|备注栏|末页注|前附表|表\s*\d+[^。；]{0,12}注|第\d+行)"
+    r"|表下注\d*[:：]|备注栏[:：]")
+_POINTER_ONLY = re.compile(
+    r"(?:见|按|详见)[^。；]{0,20}(?:附件\s*\d+|合同专用条款|表下注|备注栏)")
+
+def _implicit_carrier_clause(t):
+    """round20: obligation hidden in contract special terms / annex
+    table footnotes / proof-list notes, main text carrying only a
+    pointer. Such clauses were derived but graded P2 (36/96 in the
+    round20 implicit sample) so findings only noted, never alarmed.
+    A carrier clause with a numeric/qualitative duty is alarm-grade."""
+    if not _IMPLICIT_CARRIER.search(t):
+        return False
+    return bool(re.search(
+        r"\d|不得|禁止|须|必须|不予|无效|实质性|同一人|为准|一致", t))
+
+def _pointer_only_clause(t):
+    """Pure cross-reference pointer with no duty of its own: the duty
+    lives in the carrier clause (promoted above); judging the pointer
+    separately only duplicates alarms."""
+    return bool(_POINTER_ONLY.search(t)) and not re.search(
+        r"\d+\s*(?:%|元|万元|天|日|个月|年|人|台|套|份|次|分贝)|"
+        r"不得|禁止|不予|无效|实质性", t)
+
 def _clause_disposition(t):
     w0=_wide_p2_clause(t)
     if w0 in ('评分描述','表单残留') and re.search(r'主观分|客观分|综合打分|在此粘贴|_{3,}',t):
         return ('p2',w0)
     if re.search(r'(?:甲方|发包人)[^。；]{0,24}(?:迟延支付|逾期支付|拒付)[^。；]{0,40}乙方有权|监理人应在收到|可不再重复提交|投标人不需提供|无需投标人|甲方在任何时候可以向乙方发出',t):
         return ('p2','他方主体/豁免')
+    if _implicit_carrier_clause(t): return ('keep','隐含载体义务')
+    if _pointer_only_clause(t): return ('p2','交叉引用指针')
     if _strong_keep_clause(t): return ('keep','强护栏')
     h=_hard_drop_clause(t)
     if h: return ('drop',h)
@@ -1175,6 +1203,8 @@ definition/form discards with reasons, for audit/sampling."""
     clauses = []
     for i, rec in enumerate(kept):
         grade = "P2" if rec["disposition"] == "p2" else _grade(rec["text"])
+        if rec["disposition_reason"] == "隐含载体义务" and grade == "P2":
+            grade = "P1"  # round20: carrier duty must alarm, not note
         clauses.append({"id": "T%02d" % (i + 1), "text": rec["text"],
                         "grade": grade,
                         "disposition": rec["disposition"],
