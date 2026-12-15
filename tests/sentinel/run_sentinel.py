@@ -27,6 +27,22 @@ CASES = [
     # round14 counting lane
     ("check_consistency.py", "count-sum-bad.txt", 2),   # 分区合计≠总数必报
     ("check_consistency.py", "count-sum-good.txt", 0),  # 合计吻合不报
+    # round15 counting/date-chain governance
+    ("check_date_chain.py", "date-chain-validity-bad.txt", 2),   # 有效期差1天
+    ("check_date_chain.py", "date-chain-validity-good.txt", 0),
+    ("check_date_chain.py", "date-chain-span-bad.txt", 2),       # 工期跨度+验收倒置
+    ("check_date_chain.py", "date-chain-cert-expiry.txt", 0),    # 证书有效期至X年非期限
+    ("check_consistency.py", "tax-triple-bad.txt", 2),           # 含税漏税额
+    ("check_consistency.py", "tax-triple-good.txt", 0),
+    ("check_consistency.py", "discount-bad.txt", 2),             # 下浮金额算术
+    ("check_consistency.py", ["quota-bid.txt", "--tender", "quota-tender.txt"], 2),
+    ("check_consistency.py", ["quota-bid-good.txt", "--tender", "quota-tender.txt"], 0),
+    # round15 借鉴 W02 F176 closing等长守卫 / D8 cluster bootstrap
+    ("degenerate_probe.py", "closing-frozen.txt", 2),  # 首末计数等长不等必报
+    ("degenerate_probe.py", "closing-good.txt", 0),    # 首末计数一致不报
+    ("paired_eval.py", "paired-cluster.json", 0),      # 按文件cluster CI不崩
+    # round15 B路 右列分值评分表车道
+    ("score_matrix.py", "scorecol-good.txt", 0),       # 右列0-X分值定稿
 ]
 
 

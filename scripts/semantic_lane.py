@@ -60,8 +60,8 @@ GENERIC_CLAUSES = [
     ("G01", "投标总价唯一：投标函/报价表/汇总表各处总价一致，无双报价或备选报价"),
     ("G02", "分项报价合计等于投标总价（逐项相加复核）"),
     ("G03", "单价乘数量等于合价逐项正确，无单位口径错误（套/卷/平方米等）"),
-    ("G04", "报价大小写一致；含税/不含税口径与税率交代清楚"),
-    ("G05", "优惠率/折扣在各处口径一致"),
+    ("G04", "报价大小写一致；含税金额=不含税金额+税额逐组复算，含税总价栏不得填入不含税金额，税率口径交代清楚"),
+    ("G05", "优惠率/折扣在各处口径一致；优惠下浮金额=下浮基数×下浮率、下浮后金额=基数-下浮金额逐项复算"),
     ("G06", "投标人名称、项目名称、项目编号在各分册一致"),
     ("G07", "法定代表人、授权代表、项目负责人等人员身份各处一致，授权期限覆盖投标截止"),
     ("G08", "投标日期不晚于截止时间；投标有效期各处一致且满足招标要求"),
@@ -76,6 +76,9 @@ GENERIC_CLAUSES = [
     ("G17", "工作范围完整：技术方案承诺的服务/工作内容全部进入报价清单与商务范围，无漏项、无重复计价"),
     ("G18", "证明材料时效：信用查询等截图/证明的生成日期在招标要求的时间窗口内"),
     ("G19", "合同商务逐项响应：付款节点比例合计、质保金/保函比例与基数、违约金、知识产权与保密期限逐项有明确回应，非仅原则性套话"),
+    # round15: counting was the weakest lane (combined 3/7 vs bare 6/7;
+    # model summed 3+8+4+3 as 19). Explicit counting clause + script lane.
+    ("G20", "计数分配逐项核对：逐岗/逐厅/分区/班次/逐项数量分项相加等于声称总数，且与招标定额/分配逐项一致（reason须列式相加，如3+8+4+3=18）"),
 ]
 
 # --- Generic-clause pruning by tender signal (spiral12 FP governance) ---
@@ -136,6 +139,9 @@ _GENERIC_PRUNE_RULES = {
     "G18": (r"信用|截图|查询.{0,6}(日期|时间|窗口)",
             r"信用查询|信用.{0,4}截图",
             "skip", "招标无信用查询/证明时效要求", "downgrade"),
+    "G20": (r"逐岗|逐厅|分区|班次|分配|岗位.{0,8}人|展厅.{0,8}台|合计\s*\d+\s*(?:人|台|件|组|套)",
+            r"逐岗|逐厅|分区|班次|早班|晚班|展厅.{0,8}台|合计\s*\d+\s*(?:人|台|件|组|套)",
+            "skip", "招标无计数分配/定额要求", "keep"),
 }
 # G19 needs a contract chapter, not a stray 合同 mention (a track-record
 # 合同签订 date must not switch it on): count distinct contract-business
@@ -262,7 +268,11 @@ REQ_HINT = re.compile(
     r"须|应|不得|禁止|★|▲|资格|限价|截止|评分|分值|有效期|保证金|"
     r"签章|盖章|签字|响应|提供|具备|不少于|不超过|无效|废标|否决|"
     r"付款|质保|违约|知识产权|保密|合同|分包|联合体|工期|保函|保证金|"
-    r"正本|副本|电子版")
+    # round15 harmful flips S4M15/M18: allocation （具体分配为：…合计8台）
+    # and parameter thresholds （精度不低于±3%RH) carried no hint word
+    # and were dropped before judging.
+    r"正本|副本|电子版|不低于|不大于|精度|误差|分配|合计\s*\d|"
+    r"控制范围|逐岗|逐厅|分区|班次")
 
 
 _HEADING = re.compile(r"^\d+(?:\.\d+)*\s*[\u4e00-\u9fffA-Za-z]{2,18}$")
@@ -502,11 +512,255 @@ def _clause_keep_guard(t):
         return True
     if re.search(r'不同供应商委托同一|同一单位或者个人办理', t):
         return True
+    # round15: numeric parameter / allocation duties have no bidder
+    # subject （相对湿度控制精度不低于±3%RH; 具体分配为：古生物展厅2台…
+    # 合计8台) but are judgeable obligations, not noise.
+    if re.search(r'(?:不低于|不大于|不超过|不少于|不高于|不小于)'
+                 r'[^。；]{0,10}\d', t):
+        return True
+    if re.search(r'(?:分配为|逐厅|逐岗|分区|班次)[^。；]{0,60}\d+\s*'
+                 r'(?:台|人|名|件|组|套)', t):
+        return True
+    if re.search(r'±\s*\d', t) and re.search(r'精度|误差|范围', t):
+        return True
+    return False
+
+
+def _strong_keep_clause(t):
+    """round15 recovery guardrails: dropped-set true obligations were
+    killed by hard-drop patterns running before the keep guard
+    (scoring 不得分 tail, 视同小微 policy pattern, committee
+    procedure pattern). These narrow bidder-duty shapes win first."""
+    if re.search(r'(?:须|应|必须)(?:提供|附|提交|出具)[^。；]{0,30}'
+                 r'(?:证书|证明|报告|复印件|扫描件|声明函|承诺函|执照|'
+                 r'身份证|材料|文件)', t):
+        return True
+    if re.search(r'(?:身份证|证书|证明|执照)[^。；]{0,12}复印件', t) \
+            and re.search(r'盖章|公章|供应商|投标人|法定代表人|被授权人', t):
+        return True
+    if re.search(r'不能证明[^。；]{0,30}(?:合理性|报价)|报价合理性', t):
+        return True
+    if re.search(r'(?:乙方|承包人|联合体牵头人|投标人|供应商|报价人|我方)'
+                 r'[^。；]{0,24}(?:自行承担|不利后果|不利处理|重新提交|'
+                 r'使用中文|全面履行|应对甲方负责|负责组织|遵守有关)', t):
+        return True
+    if re.search(r'(?:履约延误|延迟交货|单方面延迟)[^。；]{0,30}'
+                 r'(?:违约|终止合同)', t):
+        return True
+    if re.search(r'专门面向中小企业采购', t) \
+            and re.search(r'资格要求|本项目', t):
+        return True
+    if re.search(r'提供了[^。；]{0,40}证明文件[^。；]{0,16}视同', t):
+        return True
+    if re.search(r'(?:供应商|投标人)有下列情形之一[^。；]{0,40}失信', t):
+        return True
+    if re.search(r'向乙方发出[^。；]{0,12}(?:书面)?指示', t):
+        return True
+    if re.search(r'请配合[^。；]{0,24}否则[^。；]{0,20}不利', t):
+        return True
+    if re.search(r'(?:所有要求|要求)[^。；]{0,30}(?:签字|盖章)[^。；]{0,20}'
+                 r'(?:须|应|必须)[^。；]{0,12}(?:加盖|签字|盖章)', t):
+        return True
+    if re.search(r'根据本合同[^。；]{0,16}(?:向甲方)?提供以下服务', t):
+        return True
+    if re.search(r'拒不|不得存在[^。；]{0,12}控股|控股、管理关系|'
+                 r'行贿|应当场提出|严禁贿赂|违约金[^。；]{0,20}\d+%', t):
+        return True
+    if re.search(r'资格要求[^。；]{0,36}提供[^。；]{0,12}材料|'
+                 r'已[^。；]{0,20}提交[^。；]{0,24}证明材料', t):
+        return True
+    if re.search(r'(?:乙方|承包人|供应商|投标人|中标人|成交供应商|'
+                 r'合同当事人)[^。；]{0,30}(?:负责[^。；]{0,16}'
+                 r'(?:清点|检验|接收)|支付[^。；]{0,16}(?:违约金|费用)|'
+                 r'还将提供|不得以贿赂)', t):
+        return True
+    return False
+
+
+def _round15_noise(t):
+    """round15 residual noise types (fresh 200 retained labelled
+    39.5% noise: 程序叙述/标题表单/碎片/评分描述/定义/政策背景).
+    Type-level shapes only; strong-keep duties already exempted."""
+    # definition sentences: X是指/系指... (even if a bidder noun is
+    # mentioned inside the definition, no judgeable duty is stated)
+    if re.search(r'(?:是指|系指|指的是)', t) \
+            and not re.search(r'须提供|应提供|不得|违约金|保证金|★|▲', t):
+        return True
+    # pure scoring-tier description: 得X分/最高得/得0分 without a
+    # material-submission duty (that duty is strong-kept above)
+    if re.search(r'(?:得|最高得|最多得)\s*\d+(?:\.\d+)?\s*分|得0分', t) \
+            and not re.search(r'[★▲]|须提供|应提供|须附|应提交|须提交', t):
+        return True
+    if re.search(r'^(?:\d+[.、])?\s*(?:未提供|未提交)[^。；]{0,20}'
+                 r'(?:得0分|不得分|扣)', t):
+        return True
+    # policy/regulatory subjects acting on purchasers or the system,
+    # not on this bidder
+    if re.search(r'^(?:\d+[.、])?\s*(?:各地区|各部门|国务院有关部门|'
+                 r'各级政府部门|各预算单位|中小企业主管部门|'
+                 r'政府采购监督管理部门)', t):
+        return True
+    if re.search(r'任何单位和个人不得要求供应商提供', t):
+        return True
+    if re.search(r'采购人在政府采购活动中应当', t):
+        return True
+    if re.search(r'不属于中小企业[^。；]{0,30}不适用', t):
+        return True
+    # procedure narration with no bidder action
+    if re.search(r'合格供应商不足\s*\d+\s*家[^。；]{0,16}不得继续', t):
+        return True
+    if re.search(r'(?:磋商小组|评标委员会|评审小组)组成见', t):
+        return True
+    if re.search(r'开启响应文件[^。；]{0,24}公布供应商名称', t):
+        return True
+    if re.search(r'相同品牌[^。；]{0,20}按一家(?:投标人|供应商)计算', t):
+        return True
+    if re.search(r'验收工作组应由[^。；]{0,30}(?:牵头|组成|参与)', t):
+        return True
+    if re.search(r'信用记录查询的结果[^。；]{0,30}(?:留存|保存)', t):
+        return True
+    if re.search(r'评标时[^。；]{0,30}(?:评审|综合比较|评价)', t) \
+            and not re.search(r'投标人(?:应|须|必须|不得)', t):
+        return True
+    # form signature residue: seal/signature/date blanks, no duty verb
+    if re.search(r'（(?:单位)?公章）|（签字或盖章）|（盖章）', t) \
+            and not re.search(r'须|必须|应当|不得|应加盖|应签字', t) \
+            and len(t) < 120:
+        return True
+    if re.search(r'(?:声明函|承诺函|承诺书|声明书)[^。；]{0,20}[:：]\s*$', t):
+        return True
+    if re.search(r'致\s*\(采购人或采购代理机构\)\s*[:：]?\s*$', t):
+        return True
+    # bare headings: numbered short title, no predicate
+    if re.match(r'^(?:\d+(?:\.\d+)*[.、]?|[一二三四五六七八九十]+、|'
+                r'第\d+条)[^。；：:]{2,18}$', t) \
+            and not re.search(r'应|须|不得|必须|提供|提交|承担|保证金|'
+                              r'违约|资格|★|▲', t):
+        return True
+    if re.match(r'^[^。；]{2,14}关于[^。；]{2,12}的约定$', t):
+        return True
+    # bidder exemption / no-action clauses
+    if re.search(r'(?:乙方|承包人|供应商)不承担[^。；]{0,10}责任', t) \
+            and not re.search(r'须|必须|应当[^。；]{0,12}(?:提供|提交|支付)', t):
+        return True
+    # contract formation / document-order boilerplate
+    if re.search(r'(?:签字|盖章)[^。；]{0,16}后生效', t) \
+            and not re.search(r'须|必须|应当', t):
+        return True
+    if re.search(r'合同文件的?优先顺序|合同文件组成及优先顺序', t):
+        return True
+    if re.search(r'可以就争议自行和解|争议自行和解', t):
+        return True
+    # background blocks: contact info / cover+TOC / placeholder header
+    if re.search(r'采购人信息|采购代理机构信息|项目联系方式', t) \
+            and re.search(r'地址|电话|联系人', t):
+        return True
+    if re.search(r'总目录第[一二三四五]部分', t):
+        return True
+    if re.search(r'合同编号[:：]\s*\[', t):
+        return True
+    # fragments: dangling conditional / empty duty slot / reminder
+    if re.search(r'应履行的其他义务[:：]\s*/?\s*$', t):
+        return True
+    if re.match(r'^系（[^）]{2,12}）的法定代表人$', t):
+        return True
+    if re.match(r'^提醒[:：]', t):
+        return True
+    if re.search(r'后附格式[^。；]{0,16}自拟\s*$', t):
+        return True
+    if re.search(r'其他需补充的内容[:：]见', t):
+        return True
+    if re.search(r'操作方法可以参照[^。；]{0,30}操作须知', t):
+        return True
+    # --- broad type shapes (population-sized, labelled-precision
+    # checked on the round15 fresh sample; material/star duties
+    # exempted, strong-keep already ran) ---
+    if re.search(r'[★▲]|须提供|应提供|须附|应提交|须提交', t):
+        return False
+    if re.search(r'(?:我方|投标人|供应商|乙方|承包人|中标人|成交供应商|'
+                 r'合同当事人)[^。；]{0,30}(?:承担[^。；]{0,8}责任|应包括|'
+                 r'均须|须[^。；]{0,12}通知|负责|支付|应当|不得|严禁|'
+                 r'承诺[^。；]{0,16}应当|还将提供)', t):
+        return False
+    if re.search(r'控股|违约金[^。；]{0,20}\d+%|行贿|贿赂|恶意串通|'
+                 r'追究违约责任|履行本合同义务|质疑[^。；]{0,30}工作日内提出|'
+                 r'应是本单位职工|常驻项目现场|报价一览表为准|'
+                 r'投标文件有效期|质保期自[^。；]{0,16}\d+\s*(?:个月|年)|'
+                 r'均应采取[^。；]{0,16}措施|有权解除合同|'
+                 r'未与其他单位组成联合体|郑重声明|声明函本单位|'
+                 r'应将[^。；]{0,24}密封', t):
+        return False
+    # other-party duty, bidder only as object （甲方应向乙方支付...)
+    if re.search(r'(?:甲方|采购人|发包人|采购代理机构|代理机构|招标人)'
+                 r'[^。；]{0,24}(?:应当|应|须|将|有权|负责)', t) \
+            and not re.search(r'(?:乙方|承包人|供应商|投标人)'
+                              r'(?:应|须|必须|不得)', t):
+        return True
+    # contract boilerplate with no bidder-side duty verb
+    if re.search(r'合同当事人|本合同|专用合同条款|通用合同条款', t) \
+            and not re.search(r'(?:乙方|承包人|供应商|投标人)'
+                              r'(?:应|须|必须|不得|承担|负责|提供|提交)', t):
+        return True
+    # SME policy background without a submission/eligibility duty
+    if re.search(r'中小企业|小微企业', t) \
+            and not re.search(r'声明函|专门面向|不得将合同分包|须|必须|'
+                              r'提供|提交', t):
+        return True
+    if re.search(r'融资|申请贷款|贷款服务|信用融资', t) \
+            and not re.search(r'须|必须|应当|不得', t):
+        return True
+    # interpretive clauses （以...为准/所称/有效组成部分）
+    if re.search(r'所称|以[^。；]{0,24}为准|有效组成部分|'
+                 r'不因[^。；]{0,16}而失效', t):
+        return True
+    # bidder right/permission, no duty
+    if re.search(r'(?:乙方|承包人|供应商|投标人|中标人)(?:有权|可以)', t) \
+            and not re.search(r'须|必须|不得|应当', t):
+        return True
+    # committee procedure, no bidder action
+    if re.search(r'(?:磋商小组|评标委员会|评审小组|评审委员会)'
+                 r'(?:将|应当|应|根据|按)', t) \
+            and not re.search(r'(?:供应商|投标人)'
+                              r'(?:应|须|必须|不得|提交|提供)', t):
+        return True
+    if re.search(r'组成部分|签订采购合同的依据|期限[:：]\s*/?\s*$|'
+                 r'详见[^。；]{0,20}(?:前附表|资料表|供应商须知)|'
+                 r'见《供应商须知|见供应商须知|是否允许分包，见|'
+                 r'邀请供应商方式见|基本资质要求详见', t):
+        return True
+    if re.search(r'响应文件开启|将把合同授予|评审方法[:：]详见|'
+                 r'下载[^。；]{0,16}驱动|报价依据[:：]|响应报价依据|'
+                 r'另行签订[^。；]{0,12}合同|确定下一候选人|'
+                 r'重新开展采购活动|提交最后报价的供应商不得少于|'
+                 r'酌情推迟|磋商程序采取|信用记录查询[^。；]{0,30}视同', t):
+        return True
+    if re.search(r'地址[:：][^。；]{0,40}联系人[:：][^。；]{0,30}电话[:：]|'
+                 r'^第\d+页共\d+页|序号[^。；]{0,20}名称[^。；]{0,20}备注', t):
+        return True
+    if re.search(r'^\d+[、.][^。；]{2,24}[（(]\d+-\d+分[）)]评审内容|'
+                 r'价格评分[＝=]|报价得分[＝=][^。；]{0,24}基准价|'
+                 r'评分细则[^。；]{0,30}总分\s*\d+\s*分[^。；]{0,40}满分', t):
+        return True
+    if re.search(r'双方签字[^。；]{0,12}生效|签字盖章后\d|'
+                 r'合同履行完后自动终止|不可抗力[^。；]{0,36}'
+                 r'(?:免除责任|不[^。；]{0,8}承担[^。；]{0,12}责任)|'
+                 r'履约保证金用于补偿|调整合同价格|'
+                 r'投标文件应由[^。；]{0,30}构成', t):
+        return True
+    # bare numbered heading without obligation verb
+    if re.match(r'^(?:\d+(?:\.\d+)*[.、]?|[一二三四五六七八九十]+、)'
+                r'[^。；：:]{2,20}$', t) \
+            and not re.search(_OBLIG_VERB, t):
+        return True
     return False
 
 
 def _is_noise_clause(t):
     """True = no bidder-side judgeable obligation; drop from T-clauses."""
+    if _strong_keep_clause(t):
+        return False
+    if _round15_noise(t):
+        return True
     if re.search(r'磋商小组|评标委员会|评审专家|评审小组|评审委员会', t) \
             and not re.search(r'须提供|应提供|须附|双方应遵照|签字确认后', t) \
             and (not re.search(_BIDDER_SUBJ + r'[^。；]{0,20}' + _OBLIG_VERB, t)
@@ -767,6 +1021,9 @@ SYSTEM = """你是审标语义判定员。逐条判定投标文件对招标条�
 - 合并条款含多个子项（（1）（2）…或表格行）时逐子项核对：任一子项缺失/矛盾判部分响应/矛盾并在 reason 逐项指明缺哪个子项；全部子项均有对应才判响应。不得因父条款概括承诺判响应，也不得因子项表述方式不同判部分响应。
 - 附件目录/材料清单列明某材料且正文声明提供，即视为已提供；不得以「未展示原件/复印件内容、无法核实真伪」判部分响应/未找到证据（真伪与原件核对不在文本判定范围）。只有材料缺项、目录与正文矛盾、主体/日期/编号不一致才判负。
 - 签章/装订/密封/递交等形式事项：标书明确声明已签章/密封/按时递交即判响应；文本无法核实实际物理状态不判部分响应（人工/视觉核）。声明缺失或自相矛盾才判负。
+- 标书明确声明了与招标要求相反的事实（如要求OFD格式而标书声明采用PDF、要求电子签章而声明未另行附加签章、参数填±4而要求±3），判「矛盾」并点名错值，不得以「无法确认实际状态」判未找到证据——声明本身就是证据。
+- 计数/分配/合计类：reason 必须列式相加（逐项数字逐个列出再写合计，如3+8+4+3=18≠声称19），并与招标定额逐项对照；不许只写「合计一致」而不列式。优惠下浮须复算下浮金额=基数×率、下浮后=基数-下浮金额；含税须复算含税=不含税+税额。复算结果与标书声称不符即判矛盾并写出正确值。
+- 日期链类：有效期起止日期与天数、工期开工至竣工跨度、质保届满日（起算满N年/月对应日前一日）、验收与竣工先后、交付与合同生效先后，逐项复算并在 reason 写出日期差；差1天也判矛盾。
 - 标书用同义表述完整承诺同一义务（数值/期限/对象一致）判响应，不得要求逐字复述招标原文；数值/期限/对象任一不一致判矛盾/部分响应。
 - 部分响应/未找到证据的 reason 若只能写「未明确/不够详细/无法核实」而指不出具体缺哪个子项、数字或材料，改判响应。
 - 只输出 JSON 数组，不要其他文字。每条格式：{"id": "条款id", "verdict": "响应", "evidence": "原文摘录", "reason": "一两句理由，含关键数字"}，verdict 只能取 响应/部分响应/未响应/矛盾/未找到证据 之一。"""
@@ -830,7 +1087,13 @@ def sanitize_findings(findings):
     13 batches, losing the whole lane). Dropped items surface via
     missing_ids census, never silently pass."""
     clean, dropped = [], 0
-    for f in findings:
+    flat = []
+    for f in findings:  # round15: retry batches returned nested lists
+        if isinstance(f, list):
+            flat.extend(f)
+        else:
+            flat.append(f)
+    for f in flat:
         if not isinstance(f, dict):
             dropped += 1
             continue
@@ -861,7 +1124,10 @@ def judge_batch_chunked(tender, bid, clauses, chunk_chars=3000, topk=3):
               "\n\n【投标文件相关片段（长标书切分检索所得，非全文；"
               "片段外内容视为未提供，证据只能摘自片段）】\n" + excerpt +
               "\n\n【待判定条款】\n" + clause_txt +
-              "\n\n逐条判定以上 %d 条，输出 JSON 数组。" % len(clauses))
+              "\n\n逐条判定以上 %d 条，输出 JSON 数组。必须恰好返回 %d 条，"
+              "id 依次为 %s，一条不许少、不许合并。"
+              % (len(clauses), len(clauses),
+                 ",".join(c["id"] for c in clauses)))
     res = chat([{"role": "system", "content": SYSTEM},
                 {"role": "user", "content": prompt}],
                max_tokens=8000, timeout=900)
@@ -874,7 +1140,10 @@ def judge_batch(tender, bid, clauses):
     clause_txt = "\n".join("%s: %s" % (c["id"], c["text"]) for c in clauses)
     prompt = ("【招标文件】\n" + tender + "\n\n【投标文件】\n" + bid +
               "\n\n【待判定条款】\n" + clause_txt +
-              "\n\n逐条判定以上 %d 条，输出 JSON 数组。" % len(clauses))
+              "\n\n逐条判定以上 %d 条，输出 JSON 数组。必须恰好返回 %d 条，"
+              "id 依次为 %s，一条不许少、不许合并。"
+              % (len(clauses), len(clauses),
+                 ",".join(c["id"] for c in clauses)))
     res = chat([{"role": "system", "content": SYSTEM},
                 {"role": "user", "content": prompt}],
                max_tokens=8000, timeout=900)
@@ -967,17 +1236,22 @@ def main():
         return 2
 
     # round13: batches return fewer/non-dict findings (S1 116/146
-    # clauses); census caught it but lane shipped incomplete. One
-    # retry pass over missing clause ids; failure keeps first pass.
-    _clean, _ = sanitize_findings(findings)
-    _got = {f.get("id") for f in _clean}
-    _missing = [c for c in clauses if c["id"] not in _got]
-    if _missing:
-        print("[semantic] retrying %d missing clauses once"
-              % len(_missing), file=sys.stderr)
+    # clauses); census caught it but lane shipped incomplete.
+    # round15: a single same-size retry batch often degenerates whole
+    # (S1/S2/S3/S5 each still missing exactly one batch of 10-20,
+    # generic G01/G02 among them -- two harmful flips traced to this).
+    # Retry in small batches of 5, up to two rounds.
+    for _round in range(2):
+        _clean, _ = sanitize_findings(findings)
+        _got = {f.get("id") for f in _clean}
+        _missing = [c for c in clauses if c["id"] not in _got]
+        if not _missing:
+            break
+        print("[semantic] retrying %d missing clauses (round %d, "
+              "batch 5)" % (len(_missing), _round + 1), file=sys.stderr)
         try:
-            for i in range(0, len(_missing), a.batch):
-                batch = _missing[i:i + a.batch]
+            for i in range(0, len(_missing), 5):
+                batch = _missing[i:i + 5]
                 if chunk_chars:
                     got, sec, rmap = judge_batch_chunked(
                         tender, bid, batch, chunk_chars=chunk_chars)
@@ -992,6 +1266,7 @@ def main():
         except PoolError as e:
             print("[semantic] missing-clause retry failed, keeping "
                   "first pass: %s" % e, file=sys.stderr)
+            break
     findings, dropped = sanitize_findings(findings)
     if dropped:
         print("[semantic] dropped %d non-dict findings (degenerate "

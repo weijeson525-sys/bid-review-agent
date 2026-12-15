@@ -42,9 +42,13 @@ import sys
 from _guard import read_input
 
 MARKER = re.compile(r"\[\[(p\.\d+|¶\d+|L\d+)\]\]")
-ANCHOR = re.compile(r"(?:总分|分值组成|分值构成)\s*[^\d]{0,6}"
+# round15 anchor guards: 主观分总分值在15分以下 (threshold, not a
+# total), 商务部分总分20分 (subtotal, handled as category), and
+# 考核满分100分 (performance appraisal) are not total anchors.
+ANCHOR = re.compile(r"(?:总分|分值组成|分值构成)(?:为|是)?\s*[:：]?\s*"
                     r"(\d+(?:\.\d+)?)\s*分|共\s*(100)\s*分|"
-                    r"满分\s*100\s*分")
+                    r"满分\s*100\s*分|累计最高得分\s*(100)\s*分|"
+                    r"合计\s*(100)\s*分")
 CAT_NAME = re.compile(
     r"^(技术|商务|价格|报价|综合|商务技术|技术商务|施工组织设计|"
     r"资信|信誉|服务)(分|部分|标|评审)?$|"
@@ -379,6 +383,195 @@ def _parse_column(lines,pages):
     return cats,uniq
 
 
+# --- round15 right-column score lane --------------------------------
+# 16/23 finalization failures were mostly unparsed column tables:
+# 评审项/详细描述/分值， 评标因素/分值（分）/评价要素，
+# 评标因素/评分标准/分值， 序号/评审因素/评审细则/分值，
+# 评审条款/评审细则/分值说明， 序号/评分因素/评分细则（评分范围）.
+# Common shape: score token in a right column (bare number, 0-X,
+# X分 at line end / alone), item name in a left column, often
+# vertically centred and wrapped into 2-8 char fragments around the
+# score line. Category rows are （X部分（N分）) headings.
+_SCOL_HEADER = re.compile(
+    r'(评审项|评审因素|评分因素|评标因素|评分内容|评审条款|评分项目)'
+    r'.*(分值|详细描述|评价要素|评审细则|评分细则|评分标准|评标标准|'
+    r'评审标准)')
+_SCOL_END = re.compile(r'^\s*合计\s*\d+\s*分|响应文件格式|投标文件格式|'
+                       r'^\s*第[一二三四五六]章|采购项目需求|'
+                       r'最小评分单位')
+_NAME_FRAG_BAD = re.compile(r'评审|标准|说明|供应商|投标人|响应文件|根据|'
+                            r'提供|满足|完整|合理|针对|缺陷|缺失|不得分|'
+                            r'满分|基准价|报价得分|得分|扣|分）|（\d|'
+                            r'第\d+页|详见|按照|统一|公式|计算|公章|电子版|复印件|加盖|序号')
+
+
+def _parse_scorecol(lines, pages):
+    cats, items = [], []
+    regions = []
+    for i, l in enumerate(lines):
+        if _SCOL_HEADER.search(l) and len(l.strip()) < 80 \
+                and not re.search(r'[。；;]', l):
+            end = min(len(lines), i + 460)
+            for j in range(i + 5, end):
+                if _SCOL_END.search(lines[j]):
+                    end = j + 1 if '合计' in lines[j] else j
+                    break
+            regions.append((i, end))
+    # merge overlapping regions
+    merged = []
+    for a, b in sorted(regions):
+        if merged and a < merged[-1][1]:
+            merged[-1] = (merged[-1][0], max(merged[-1][1], b))
+        else:
+            merged.append((a, b))
+    for a, b in merged:
+        # category headings inside/just before region
+        for j in range(max(0, a - 12), b):
+            s = lines[j].strip()
+            m = re.match(r'^[（(]?[一二三四五]?[）)]?\s*'
+                         r'([\u4e00-\u9fff]{2,8}(?:部分|标|评审|评分))'
+                         r'\s*[：:]?\s*[（(](\d+(?:\.\d+)?)\s*分[）)]', s)
+            if m and float(m.group(2)) >= 10:
+                name = _col_clean(m.group(1))
+                if not any(c['name'] == name
+                           and c['score'] == float(m.group(2))
+                           for c in cats):
+                    cats.append({'page': pages[j], 'name': name,
+                                 'score': float(m.group(2)),
+                                 'kind': 'cat', 'line': j})
+            m = re.match(r'^\s*\d+[、.]\s*([\u4e00-\u9fff]{2,8}部分)'
+                         r'(?:[（(][^）)]*[）)])?\s*总分\s*'
+                         r'(\d+(?:\.\d+)?)\s*分', s)
+            if m:
+                name = _col_clean(m.group(1))
+                if not any(c['name'] == name for c in cats):
+                    cats.append({'page': pages[j], 'name': name,
+                                 'score': float(m.group(2)),
+                                 'kind': 'cat', 'line': j})
+        rows = []
+        for j in range(a, b):
+            l = lines[j]
+            s = l.strip()
+            score = None
+            # 评分范围：0～5分 (range header precedes the row)
+            m = re.search(r'评分范围[:：]?\s*0\s*[～~\-]\s*'
+                          r'(\d+(?:\.\d+)?)\s*分', s)
+            if m:
+                rows.append([j, float(m.group(1)), 'range'])
+                continue
+            # right-column token at line end: bare / 0-X / X分
+            m = re.search(r'(?:^|\s{2,})(?:0\s*[-~～]\s*)?'
+                          r'(\d+(?:\.\d+)?)\s*分?\s*$', l)
+            if m:
+                # token must sit in right column (digit position)
+                if m.start(1) >= 24 and not re.search(
+                        r'得\s*$|满分\s*$|扣\s*$|最高\s*$|每.{0,6}$',
+                        l[:m.start(1)]):
+                    score = float(m.group(1))
+            # middle-column X分 followed by standard text (07 style)
+            if score is None:
+                m = re.match(r'^\s{0,10}(\d+(?:\.\d+)?)\s*分\s{2,}\S', l)
+                if m:
+                    score = float(m.group(1))
+            # score alone on its line
+            if score is None:
+                m = re.match(r'^\s*(\d+(?:\.\d+)?)\s*分\s*$', l)
+                if m and float(m.group(1)) <= 60:
+                    score = float(m.group(1))
+            if score is not None and 0 < score <= 60:
+                if re.search(r'合计|总分|满分\s*100', s):
+                    continue
+                # bare page number in right column: neighbours are
+                # blank / repeated header / marker remnants
+                if re.fullmatch(r'\d+', s):
+                    nb = [lines[k].strip() for k in (j - 1, j + 1)
+                          if 0 <= k < len(lines)]
+                    if any(not x or _SCOL_HEADER.search(x)
+                           or x in ('分', '值') for x in nb):
+                        continue
+                rows.append([j, score, 'col'])
+        # name fragments: left-column short CJK lines in the window
+        # between neighbouring score rows (vertically centred names
+        # can sit ~10 lines from the score token).
+        def frag_at(k):
+            l = lines[k]
+            if _col_xoff(l) > 16:
+                return None
+            t = l.strip()
+            m = re.match(r'^[一二三四五六七八九十]+、'
+                         r'([\u4e00-\u9fff]{3,16})[:：]$', t)
+            if m:
+                return _col_clean(m.group(1))
+            m = re.match(r'^(?:\d+\s+)?([\u4e00-\u9fff、，（）]{2,12})$', t)
+            if m and not _NAME_FRAG_BAD.search(m.group(1)):
+                return _col_clean(m.group(1))
+            # left fragment followed by standard text / score token
+            m = re.match(r'^\s*(?:\d+\s+)?([\u4e00-\u9fff、]{2,12})'
+                         r'\s{2,}\S', l)
+            if m and _col_xoff(l) <= 10 \
+                    and not _NAME_FRAG_BAD.search(m.group(1)):
+                return _col_clean(m.group(1))
+            return None
+        used_name_lines = set()
+        row_lines = [r[0] for r in rows]
+        for idx, (j, score, kind) in enumerate(rows):
+            lo = row_lines[idx - 1] + 1 if idx > 0 else a
+            hi = row_lines[idx + 1] if idx + 1 < len(rows) else b
+            lo = max(a, lo, j - 22)
+            hi = min(b, hi, j + 23)
+            fr = []
+            for k in range(lo, hi):
+                if k in used_name_lines:
+                    continue
+                t = frag_at(k)
+                if t:
+                    fr.append((k, t))
+            if not fr:
+                # same name reused for a second sub-row （技术指标响应
+                # 14+16): allow reusing the fragment line
+                for k in range(lo, hi):
+                    t = frag_at(k)
+                    if t:
+                        fr.append((k, t))
+            if not fr:
+                continue
+            fr.sort(key=lambda kt: (abs(kt[0] - j), kt[0]))
+            # take closest fragments that form a contiguous-ish name
+            chosen = [fr[0]]
+            for k, t in fr[1:]:
+                if len(chosen) >= 3:
+                    break
+                if abs(k - chosen[0][0]) <= 6:
+                    chosen.append((k, t))
+            chosen.sort()
+            name = ''.join(t for _, t in chosen)
+            name = re.sub(r'^(价格部分|商务部分|技术部分|综合部分)', '',
+                          name)
+            name = re.sub(r'(价格部分|商务部分|技术部分)$', '', name)
+            if len(name) < 2:
+                continue
+            for k, _ in chosen:
+                used_name_lines.add(k)
+            items.append({'page': pages[j], 'name': name[:20],
+                          'score': score, 'kind': 'item', 'line': j})
+    # dedupe identical name+score (repeated header regions)
+    by_name = {}
+    for it in items:
+        by_name.setdefault(it['name'], set()).add(it['score'])
+    seen_name = {}
+    for it in items:
+        if len(by_name[it['name']]) > 1:
+            seen_name[it['name']] = seen_name.get(it['name'], 0) + 1
+            it['name'] = it['name'] + '一二三四'[seen_name[it['name']] - 1]
+    uniq = []
+    for it in items:
+        if any(u['name'] == it['name'] and u['score'] == it['score']
+               and abs(u['line'] - it['line']) <= 6 for u in uniq):
+            continue
+        uniq.append(it)
+    return cats, uniq
+
+
 def extract(text):
     raw_lines = text.splitlines()
     lines = [MARKER.sub("", ln) for ln in raw_lines]
@@ -480,6 +673,8 @@ def extract(text):
         if not s:
             continue
         for am in ANCHOR.finditer(s):
+            if re.search(r'部分[^。；]{0,14}总分|标总分|总分值|考核|绩效', s):
+                continue
             val = float(am.group(1)) if am.group(1) else 100.0
             if 10 <= val <= 1000:
                 anchors.append((pages[i], s[:60], val))
@@ -714,6 +909,106 @@ def extract(text):
         leaves = col_items
         if abs(sum(c["score"] for c in col_cats) - col_sum) < 0.01:
             cats = col_cats
+    # round15: right-column lane + numbered range headings
+    # （2、展览展示设计方案（13-25分）max is the item score;
+    # 打分区间 tier rows are sub-criteria, never items).
+    leaves = [i for i in leaves if '打分区间' not in i['name']]
+    range_items = []
+    for i, ln in enumerate(lines):
+        m = re.match(r'^\s*\d+[、.]\s*([\u4e00-\u9fff]{3,20})'
+                     r'[（(](\d+(?:\.\d+)?)\s*[-~～]\s*'
+                     r'(\d+(?:\.\d+)?)\s*分[）)]', ln.strip())
+        if m and i in region:
+            range_items.append({'page': pages[i],
+                                'name': _col_clean(m.group(1)),
+                                'score': float(m.group(3)),
+                                'kind': 'item', 'line': i})
+    if len(range_items) >= 4:
+        # add the price/quote leaf if present as a category only
+        cand = list(range_items)
+        for c in cats:
+            if c['name'] in ('报价', '投标报价', '价格') and not any(
+                    i['name'] in ('报价', '投标报价', '价格')
+                    for i in cand):
+                cand.append({'page': c['page'], 'name': c['name'],
+                             'score': c['score'], 'kind': 'item',
+                             'line': c['line']})
+        for i, ln in enumerate(lines):
+            m = re.match(r'^\s*\d+[、.]\s*([\u4e00-\u9fff]{3,20})'
+                         r'[（(](\d+(?:\.\d+)?)\s*分[）)]', ln.strip())
+            if m and i in region and not any(
+                    c['name'] == _col_clean(m.group(1)) for c in cand):
+                cand.append({'page': pages[i],
+                             'name': _col_clean(m.group(1)),
+                             'score': float(m.group(2)),
+                             'kind': 'item', 'line': i})
+        if abs(sum(i['score'] for i in cand) - 100) < 0.01:
+            leaves = cand
+    try:
+        sc_cats, sc_items = _parse_scorecol(lines, pages)
+    except Exception:
+        sc_cats, sc_items = [], []
+    sc_sum = sum(i['score'] for i in sc_items)
+    leaf_sum = sum(i['score'] for i in leaves)
+    if len(sc_items) >= 4 and abs(sc_sum - 100) < abs(leaf_sum - 100) \
+            and 85 <= sc_sum <= 115:
+        leaves = sc_items
+        if sc_cats and abs(sum(c['score'] for c in sc_cats)
+                           - sc_sum) < 0.01:
+            cats = sc_cats
+        elif sc_cats and not cats:
+            cats = sc_cats
+    # category completion: item sum reconciles but a price leaf is
+    # missing from categories （投标报价30 under 技术50+商务20), or a
+    # subtotal heading （商务部分总分20+技术部分总分80) supplies cats.
+    for it in leaves:
+        n = it['name']
+        if len(n) % 2 == 0 and n[:len(n) // 2] == n[len(n) // 2:]:
+            it['name'] = n[:len(n) // 2]
+    # wrapped category: 技术/部分/（60分） fragments within 4 lines
+    for i, ln in enumerate(lines):
+        m = re.search(r'(技术|商务|价格|综合|报价)\s*$', ln.strip())
+        if not m or _col_xoff(ln) > 16:
+            continue
+        window = ''.join(lines[i:i + 5])
+        cm = re.search(r'部分\s*[（(](\d+(?:\.\d+)?)\s*分[）)]',
+                       re.sub(r'\s+', '', window))
+        if cm and float(cm.group(1)) >= 10:
+            name = m.group(1) + '部分'
+            if not any(c['name'] == name for c in cats):
+                cats.append({'page': pages[i], 'name': name,
+                             'score': float(cm.group(1)),
+                             'kind': 'cat', 'line': i})
+    leaf_sum = sum(i['score'] for i in leaves)
+    cat_sum = sum(c['score'] for c in cats)
+    if cats and abs(leaf_sum - 100) < 0.01 \
+            and abs(cat_sum - 100) >= 0.01:
+        for it in leaves:
+            if it['name'] in ('投标报价', '报价', '价格', '价格部分') \
+                    and abs(cat_sum + it['score'] - 100) < 0.01 \
+                    and not any(c['name'] == it['name'] for c in cats):
+                cats = cats + [{'page': it['page'], 'name': it['name'],
+                                'score': it['score'], 'kind': 'cat',
+                                'line': it['line']}]
+                break
+    for i, ln in enumerate(lines):
+        m = re.match(r'^\s*(技术部分|商务部分|价格部分|综合部分)\s*$', ln)
+        if m and _col_xoff(ln) <= 16:
+            window = re.sub(r'\s+', '', ''.join(lines[i:i + 5]))
+            cm = re.search(r'[（(](\d+(?:\.\d+)?)分[）)]', window)
+            if cm and float(cm.group(1)) >= 10 and not any(
+                    c['name'] == m.group(1) for c in cats):
+                cats.append({'page': pages[i], 'name': m.group(1),
+                             'score': float(cm.group(1)),
+                             'kind': 'cat', 'line': i})
+    # cats that are merely a subset of leaves （报价25 alone) are not
+    # a category partition; clearing them lets the gate judge items.
+    leaf_sum = sum(i['score'] for i in leaves)
+    cat_sum = sum(c['score'] for c in cats)
+    if cats and abs(leaf_sum - 100) < 0.01 and cat_sum < 100 and all(
+            any(i['name'] == c['name'] and i['score'] == c['score']
+                for i in leaves) for c in cats):
+        cats = []
     return anchors, cats, leaves
 
 

@@ -5,6 +5,11 @@ A 空/拒答/工具索要型退化: output empty, refusal, or asking for tools
   returned exactly this shape in our 2026-12-14 comparison).
 B 重复/计数退化: repeated-line ratio high, or claimed 问题总数/条数
   disagrees with enumerated items (首行冻结).
+C closing 等长守卫 (round15 借鉴 W02 F175/F176): first-line count
+  sequence != last-line count sequence with equal length (>=2 counts,
+  both lines carrying 条/项/处) = 首行冻结尾部形态. F176 auto-rewrites
+  首行:=末行; bid reports must not silently rewrite finding counts,
+  so here it only flags for recheck/human review.
 Degenerate output must never be scored as a review result.
 Usage: degenerate_probe.py OUTPUT.txt ; exit 2 when degenerate.
 """
@@ -42,6 +47,17 @@ def main() -> int:
     items = len(re.findall(r"(?m)^\s*(?:\d+[.、)]|[-*]\s|问题\s*\d+)", body))
     if m and abs(int(m.group(1)) - items) > 2:
         flags.append(f"B 计数不符: 声称{m.group(1)} 枚举{items} (首行冻结嫌疑)")
+    nonempty = [ln.strip() for ln in body.splitlines() if ln.strip()]
+    if len(nonempty) >= 2:
+        def counts(ln):
+            if not re.search(r"[条项处]", ln):
+                return []
+            return [int(x) for x in re.findall(r"\d+", ln)]
+        first_c, last_c = counts(nonempty[0]), counts(nonempty[-1])
+        if len(first_c) >= 2 and len(first_c) == len(last_c) \
+                and first_c != last_c:
+            flags.append(f"C closing等长守卫: 首行计数{first_c} "
+                         f"末行计数{last_c} (首行冻结尾部, 须复核)")
     for fl in flags:
         print("DEGENERATE", fl)
     print(f"degenerate_probe flags={len(flags)} chars={len(body)}")

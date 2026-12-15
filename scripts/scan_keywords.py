@@ -101,6 +101,129 @@ def drop_reason(cat, kw, line, nxt_line):
     own, nxt = _norm(line), _norm(nxt_line)
     if kw not in own and not _crossing(own, nxt, kw):
         return "下一行归属"
+    # round15 P0a residual false positives (fresh 150 uncovered
+    # labelled 36.7% false: SME consortium/subcontract policy,
+    # dishonesty-list fragments, form headers, deviation-form
+    # instructions, marker definitions, bare headings). Text-shape
+    # rules with true-hit guards （不接受联合体/不得分包/未被列入/
+    # 须提供/无效 consequences always keep the line).
+    if not re.search(r"不接受联合体|不得分包|不得转包|不允许分包|"
+                     r"未被列入|不得参加|无效|须提供|应提供|须逐条|"
+                     r"不得将合同分包|专门面向|以联合体形式参加|控股|"
+                     r"声明函|须在《|提供《|组成联合体或者允许", own):
+        if re.search(r"中小企业|小微企业|合同份额|预留份额", own) \
+                and re.search(r"联合体|分包|视同|价格.{0,6}扣除|"
+                              r"参加评审|预留", own):
+            return "中小企业政策背景"
+        if "失信" in own and (
+                re.search(r"名单[；;]\s*$", own) and len(own) < 45
+                or re.search(r"www\.[^)]+\)[“\"]?(?:记录失信|查询|失信)",
+                             own)
+                or re.search(r"失信行\s*$|失信被执行人或重大\s*$", own)):
+            return "失信名单碎行"
+        if re.search(r"偏离.{0,16}(?:据实填写|应列明).{0,16}"
+                     r"(?:正偏离|负偏离)", own):
+            return "偏离表填写说明"
+        if re.search(r"凡标有[“\"]?[★▲][”\"]?的条款均系实质性", own):
+            return "标记定义句"
+        if re.match(r"^附件\s*\d+(?:-\d+)?[:：]?.{0,24}"
+                    r"(?:一览表|情况表|表（格式)", own):
+            return "附件表单标题"
+        if re.search(r"（格式，本项目不适用）|拟分包情况表", own):
+            return "表单不适用"
+        if re.match(r"^(?:\d+[、.])?\s*(?:注册资本|业绩|资格要求)[:：]?\s*$",
+                    own):
+            return "裸标签行"
+        if re.search(r"其他特定资格要求[:：]\s*/\s*$|"
+                     r"资格要求[:：]（本项目为资格后审）", own):
+            return "资格标题残留"
+        if re.search(r"采购代理机构资质证书编号", own):
+            return "代理机构资质"
+        if re.search(r"响应文件不予退还|拒绝接收全部或部分工程", own):
+            return "程序性不予退还"
+        if re.search(r"^[a-z]?\.?\s*[★▲]采购代理机构.{0,20}组织供应商",
+                     own):
+            return "标记粘连程序句"
+        if re.search(r"相关信誉好.{0,24}(?:综合评审|打分区间)", own):
+            return "信誉评分描述"
+        if re.search(r"业绩\s*\d+\s*(?:客观分|主观分)\s*$", own):
+            return "业绩评分行"
+        if "失信" in own and (
+                re.search(r"www\.[^)]+\)[^。；]{0,6}失信", own)
+                or re.search(r"(?:名单|当事|违法失|严重违|记录名|"
+                             r"失信主体[”\"]。?)\s*$", own)
+                and not re.search(r"不得|未被|列入[^。；]{0,20}不得", own)):
+            return "失信名单碎行"
+        if re.search(r"同意甲方拒收货物|拒收货物并", own):
+            return "拒收货物合同句"
+        if re.search(r"联合体中标的|质疑应当由组成联合体|"
+                     r"声明函》由[^。；]{0,20}出具", own):
+            return "联合体程序句"
+        if re.search(r"^(?:\d+\s+)?[\u4e00-\u9fff]{2,8}\s*"
+                     r"(?:\d+(?:\.\d+)?\s*分|[（(]\d+\s*分[）)])\s*$",
+                     own) or re.search(r"每有一项[^。；]{0,12}业绩得\s*$|"
+                                       r"证书[（(][^）)]*[）)]的得\s*\d+\s*分",
+                                       own):
+            return "评分行"
+        if re.search(r"资格要求[（(]如有[）)]|无不良行为记录|"
+                     r"列入不良行为记录名单", own) \
+                and not re.search(r"禁止参加|不得参加", own):
+            return "不良记录碎行"
+        if re.search(r"废标后[^。；]{0,24}废标理由|无效质疑|"
+                     r"视为放弃质疑|质疑[^。；]{0,24}不予接受|"
+                     r"逾期系统将拒绝接收", own):
+            return "质疑程序句"
+        if re.search(r"统一社会信用代码\s+注册资本|履历\s+业绩|"
+                     r"资质等级证书编号[:：]\s*$", own):
+            return "表单表头行"
+        if re.match(r"^[★▲][一二三四五六七八九十]+、[^。；]{2,14}$", own) \
+                or re.match(r"^附件\s*\d+[:：][^。；]{2,20}偏离表", own) \
+                or re.search(r"资格要求\s+以本文件[^。；]{0,20}为准", own):
+            return "标题目录"
+        if re.search(r"偏离表列出的偏离外|正偏离项目不作扣分|"
+                     r"履约保证金不予退还的情况", own):
+            return "偏离表说明"
+        if re.search(r"采购人在政府采购活动中应当合理确定", own):
+            return "政策背景"
+        if re.search(r"实质性响应的供应商[^。；]{0,24}最后报价|"
+                     r"磋商小组对符合资格要求", own):
+            return "程序叙述"
+        if re.search(r"分包合同项下的权益转让|暂估价[^。；]{0,24}分包|"
+                     r"分包人在分包合同项下的义务|与第三人串通给甲方|"
+                     r"树立正确的[^。；]{0,24}信誉|具有相关资质的第三", own):
+            return "合同碎行"
+        if re.search(r"平台[”\"]?拒收|系统将拒绝接收|本表所指的控股|"
+                     r"接受联合体的，还应遵守|联合体中的一方或者多方共同交纳|"
+                     r"不得参加[^。；]{0,24}(?:宴请|评审活动|代理的政府采购)|"
+                     r"关于分包合同价款支付的约定|依法重新招标|"
+                     r"一定比例分包给|偏离情况填写为|上缴国库|"
+                     r"保证金的不予退还\s*$|"
+                     r"报价给予\s*\d+%的扣除|价格扣除|"
+                     r"可以分包履行的具体内容[:：]_|是否允许分包[:：]\s*$|"
+                     r"允许分包方式履行合同|虚假资质文件|积极扩大联合|"
+                     r"组成联合体或者接受分包合同的中|合同份额占到合同总金额|"
+                     r"技术参数共\s*\d+\s*项[^。；]{0,16}负偏离扣|"
+                     r"发布废标公告|予以废标|"
+                     r"不存在恶意串通|主要工作业绩[:：]\s*$|确定资质等级", own):
+            return "程序/政策/评分碎行"
+        if re.match(r"^[一二三四五六七八九十]+、无效投标情形\s*$", own) \
+                or re.match(r"^转让、分包[:：]\s*$", own) \
+                or re.search(r"落实政府采购政策满足的资格要求[:：]\s*$",
+                             own):
+            return "标题目录"
+        if re.search(r"业绩得\s*\d+\s*分|每提供一份得\s*\d+\s*分，满分|"
+                     r"类似业绩\s+0-\d+|有一个有效业绩得", own):
+            return "业绩评分行"
+        if "失信" in own and re.search(
+                r"(?:严重违法失信|违法失信|失信)\s*$", own):
+            return "失信名单碎行"
+        # form field-header line: >=3 field labels, no duty verb
+        fields = sum(w in own for w in
+                     ("名称", "类别", "等级", "电话", "邮箱", "地址",
+                      "负责人", "分包项", "金额", "联系人"))
+        if fields >= 3 and not re.search(r"须|应|必须|不得|提供|提交",
+                                         own):
+            return "表单表头行"
     t = line.strip()
     if re.search(r"\.{4,}|…{3,}", t) and len(own) < 60:
         return "目录行"

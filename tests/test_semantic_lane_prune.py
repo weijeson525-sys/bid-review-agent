@@ -43,7 +43,7 @@ check("narrowing recorded G04/G06/G08", {"G04", "G06", "G08"} <= narrow)
 check("every prune decision has a reason",
       all(r["reason"] for r in
           rec["skipped"] + rec["downgraded"] + rec["narrowed"]))
-check("kept+skipped = 19", len(kept) + len(skipped) == 19)
+check("kept+skipped = 20", len(kept) + len(skipped) == 20)
 
 kept, rec = prune_generic(CONTRACT_TENDER, CONTRACT_BID)
 ids = {c["id"]: c["grade"] for c in kept}
@@ -60,8 +60,8 @@ ids = {c["id"]: c["grade"] for c in kept}
 check("volunteered discount keeps G05", ids.get("G05") == "P1")
 
 allc, rec = generic_all()
-check("--generic-all keeps all 19, no pruning",
-      len(allc) == 19 and not rec["skipped"] and not rec["downgraded"])
+check("--generic-all keeps all 20, no pruning",
+      len(allc) == 20 and not rec["skipped"] and not rec["downgraded"])
 
 print("prune tests %d fail" % len(fails))
 sys.exit(2 if fails else 0)

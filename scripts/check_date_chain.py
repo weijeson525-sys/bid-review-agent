@@ -1,31 +1,41 @@
 #!/usr/bin/env python3
-"""日期链硬校验 (v1.13.0, 借鉴 W02 增强器 F145 质保期届满减一天 +
-日期链模板): deterministic date-chain arithmetic, model never computes.
+"""日期链硬校验 (v1.13.0 F145 + round15 治理): deterministic date-chain
+arithmetic, model never computes.
 
-Checks in extracted bid/tender text:
-1. 质保期/保修期/缺陷责任期/有效期 N年|N个月 + 起算日(竣工/验收/签订/
-   生效/交付日期) + 文中声称的届满/到期日: expiry = start + period - 1 day
-   (inclusive-exclusive: period starting on day X ends day before the
-   same calendar day N years/months later). Mismatch = RISK.
-2. 有效期 N天 from a stated start date vs stated end date (same -1 rule).
-3. Labelled chain order: 合同签订 <= 开工 <= 竣工 <= 验收 <= 质保届满,
-   any inversion = RISK.
-Only fires when start, period and claimed end are all explicit in text;
-missing pieces are reported as 未核, never guessed.
-Usage: check_date_chain.py EXTRACTED.txt ; exit 2 on RISK.
+Checks in extracted bid text (tender/deadline/effective optional):
+1. 质保/保修/缺陷责任/质量保证/有效期 N年|N个月|N天 + 起算日 + 声称届满日,
+   paired LOCALLY (start/end within 500 chars of the period statement):
+   expiry = start + period - 1 day. Global cross-pairing is banned
+   (round15: 业绩竣工日/证书有效期至2027年被当期限跨文配对, 单份标书
+   刷出差数十万天的假 RISK). Period numbers that are calendar years
+   (有效期至2027年 / 质保期届满日期为2030年) are not periods.
+2. 有效期区间复算: 自DATE起至DATE止 + 有效期N日历天 in one sentence:
+   (end-start).days must equal N (日期差口径); mismatch = RISK with
+   both口径 printed for人工确认.
+3. 工期跨度: 开工DATE + 声称工期N日历天 + 计划竣工/完成DATE in one
+   paragraph: span vs N (次日起算 span==N; 当日起算 span==N-1 also
+   accepted); otherwise RISK 待人工确认. 验收DATE < 竣工/完成DATE in
+   same paragraph = 倒置.
+4. 交付不得早于合同生效: with --effective DATE (or tender stating
+   合同生效日期为DATE) compare bid 交付日期; rule present but date
+   unknown -> 未核, never guessed.
+5. Labelled chain order within one paragraph only (签订<=开工<=竣工<=
+   验收): cross-paragraph min-date pairing banned (业绩日期污染).
+Only fires when all pieces are explicit; missing pieces = 未核.
+Usage: check_date_chain.py BID.txt [--tender TENDER.txt]
+       [--deadline YYYY-MM-DD] [--effective YYYY-MM-DD]
+Exit 2 on RISK.
 """
+import argparse
 import re
-import sys
 from calendar import monthrange
 from datetime import date, timedelta
 
 from _guard import read_input
 
 DATE = r"(20\d{2})\s*[年\-/.]\s*(\d{1,2})\s*[月\-/.]\s*(\d{1,2})\s*日?"
-PERIOD_LABELS = ["质保期", "保修期", "缺陷责任期", "质量保证期", "有效期"]
+PERIOD_LABELS = ["质量保证期", "质保期", "保修期", "缺陷责任期", "有效期"]
 START_LABELS = ["起算", "竣工", "验收", "签订", "生效", "交付", "开工"]
-END_LABELS = ["届满", "到期", "截止", "至"]
-CHAIN = ["合同签订", "开工", "竣工", "验收", "质保届满"]
 
 
 def mk(y, m, d):
@@ -44,77 +54,210 @@ def add_months(dt, months):
 def labelled_dates(text, labels):
     out = []
     for lab in labels:
-        for m in re.finditer(re.escape(lab) + r"[^。；\n]{0,20}?" + DATE, text):
+        for m in re.finditer(re.escape(lab) +
+                             r"(?:(?!届满|到期)[^。；\n]){0,20}?" + DATE, text):
             dt = mk(*m.groups())
             if dt:
-                out.append((lab, dt, m.group(0)[:60]))
+                out.append((lab, dt, m.start(), m.group(0)[:60]))
         for m in re.finditer(DATE + r"\s*(?:为|是|的)?\s*" + re.escape(lab), text):
             dt = mk(*m.groups())
             if dt:
-                out.append((lab, dt, m.group(0)[:60]))
+                out.append((lab, dt, m.start(), m.group(0)[:60]))
+    return out
+
+
+def find_periods(text):
+    periods = []
+    for lab in PERIOD_LABELS:
+        for m in re.finditer(
+                re.escape(lab) + r"([^。；\n]{0,16}?)(\d+)\s*(年|个月|月|日历天|天|日)",
+                text):
+            mid, n, unit = m.group(1), int(m.group(2)), m.group(3)
+            if re.search(r"届满|到期|至\s*$", mid):
+                continue
+            if unit == "年" and n > 50:
+                continue
+            if unit in ("个月", "月") and n > 600:
+                continue
+            if unit in ("日历天", "天", "日") and n > 3650:
+                continue
+            tail = text[m.end():m.end() + 4]
+            if unit == "年" and re.match(r"\s*\d{1,2}\s*月", tail):
+                continue
+            months = n * 12 if unit == "年" else n if unit in ("个月", "月") else 0
+            periods.append((lab, months,
+                            n if unit in ("日历天", "天", "日") else 0,
+                            m.start(), m.group(0)[:60]))
+    for m in re.finditer(r"(\d+)\s*(年|个月|月)\s*(?:质保|保修|质量保证)",
+                         text):
+        n, unit = int(m.group(1)), m.group(2)
+        if unit == "年" and n > 50:
+            continue
+        periods.append(("质保期", n * 12 if unit == "年" else n, 0,
+                        m.start(), m.group(0)[:60]))
+    out = []
+    for p in sorted(periods, key=lambda x: x[3]):
+        if any(p[0] == q[0] and p[1] == q[1] and p[2] == q[2]
+               and abs(p[3] - q[3]) < 30 for q in out):
+            continue
+        out.append(p)
     return out
 
 
 def main() -> int:
-    if len(sys.argv) < 2:
-        print(__doc__)
-        return 2
-    text = read_input(sys.argv[1])
+    ap = argparse.ArgumentParser(description=__doc__)
+    ap.add_argument("file")
+    ap.add_argument("--tender")
+    ap.add_argument("--deadline")
+    ap.add_argument("--effective")
+    a = ap.parse_args()
+    text = read_input(a.file)
+    tender = read_input(a.tender) if a.tender else ""
     risks = 0
+
+    def flag(msg):
+        nonlocal risks
+        print("RISK " + msg)
+        risks += 1
+
     starts = labelled_dates(text, START_LABELS)
-    # dedup same date under several labels; warranty-type periods only
-    # start from 竣工/验收/交付, validity from 签订/生效/签发
-    seen, dedup = set(), []
-    for lab, dt, ctx in starts:
-        if dt not in seen:
-            seen.add(dt); dedup.append((lab, dt, ctx))
-    starts = dedup
+    for m in re.finditer(r"自\s*" + DATE + r"\s*起", text):
+        dt = mk(*m.groups())
+        if dt:
+            starts.append(("起算", dt, m.start(), m.group(0)[:60]))
+    for m in re.finditer(r"起算日(?:为|：|:)\s*" + DATE, text):
+        dt = mk(*m.groups())
+        if dt:
+            starts.append(("起算", dt, m.start(), m.group(0)[:60]))
     ends = labelled_dates(text, ["届满", "到期"])
-    periods = []
-    for lab in PERIOD_LABELS:
-        for m in re.finditer(
-                re.escape(lab) + r"[^。；\n]{0,12}?(\d+)\s*(年|个月|月|天|日)", text):
-            n, unit = int(m.group(1)), m.group(2)
-            months = n * 12 if unit == "年" else n if unit in ("个月", "月") else 0
-            periods.append((lab, months, n if unit in ("天", "日") else 0,
-                            m.group(0)[:60]))
-    if periods and starts and ends:
-        reported = set()
-        for lab, months, days, ctx in periods:
-            want = (["竣工", "验收", "交付"] if lab != "有效期"
-                    else ["签订", "生效", "签发", "起算"])
-            cand = [x for x in starts if x[0] in want] or starts
-            for slab, sdt, _ in cand:
-                expect = (add_months(sdt, months) if months
-                          else sdt + timedelta(days=days)) - timedelta(days=1)
-                # Pair with the NEAREST claimed end only, so multiple
-                # periods do not cross-fire; but report any mismatch
-                # however large (audit H9: >366d used to pass silently).
-                elab, edt, ectx = min(ends, key=lambda e: abs((e[1] - expect).days))
-                if edt == expect:
-                    print(f"OK {lab} 起算{slab}{sdt} 届满{edt} "
-                          f"(减一天规则吻合)")
-                elif (lab, expect, edt) not in reported:
-                    reported.add((lab, expect, edt))
-                    print(f"RISK {lab}届满日不符: 起算{slab}{sdt} + "
-                          f"{ctx} 应届满{expect}(减一天), 文中{elab}{edt} "
-                          f"差{(edt - expect).days}天 | {ectx}")
-                    risks += 1
-    elif periods:
-        print(f"未核 日期链三件不全: 期限{len(periods)} 起算日{len(starts)} "
-              f"届满日{len(ends)} (缺件不猜, 人工核)")
-    chain = {}
-    for lab in CHAIN:
-        ds = labelled_dates(text, [lab])
-        if ds:
-            chain[lab] = min(d for _, d, _ in ds)
-    seq = [(lab, chain[lab]) for lab in CHAIN if lab in chain]
-    for (l1, d1), (l2, d2) in zip(seq, seq[1:]):
-        if d2 < d1:
-            print(f"RISK 日期链倒置: {l1}{d1} > {l2}{d2}")
-            risks += 1
+    periods = find_periods(text)
+    reported = set()
+    for lab, months, days, pos, ctx in periods:
+        want = (["竣工", "验收", "交付", "起算"] if lab != "有效期"
+                else ["签订", "生效", "签发", "起算"])
+        cand = [x for x in starts if x[0] in want and abs(x[2] - pos) <= 500]
+        local_ends = [x for x in ends if abs(x[2] - pos) <= 500]
+        if not cand or not local_ends:
+            continue
+        elab, edt, _, ectx = min(local_ends, key=lambda e: abs(e[2] - pos))
+        cand = [x for x in cand if x[1] <= edt]
+        if not cand:
+            continue
+        slab, sdt, _, _ = min(cand, key=lambda x: abs(x[2] - pos))
+        expect = (add_months(sdt, months) if months
+                  else sdt + timedelta(days=days)) - timedelta(days=1)
+        if edt == expect:
+            print(f"OK {lab} 起算{slab}{sdt} 届满{edt} (减一天规则吻合)")
+        elif (sdt, expect, edt) not in reported:
+            reported.add((sdt, expect, edt))
+            flag(f"{lab}届满日不符: 起算{slab}{sdt} + {ctx} "
+                 f"应届满{expect}(减一天), 文中{elab}{edt} "
+                 f"差{(edt - expect).days}天 | {ectx}")
+    if periods and not reported and not any(
+            abs(x[2] - p[3]) <= 500 for p in periods for x in ends):
+        print(f"未核 日期链三件不全(局部配对): 期限{len(periods)} "
+              f"起算日{len(starts)} 届满日{len(ends)} (缺件不猜, 人工核)")
+
+    for m in re.finditer(
+            r"自\s*" + DATE + r"\s*起\s*至\s*" + DATE +
+            r"\s*止[^。；\n]{0,30}?有效期[^。；\n]{0,8}?(\d+)\s*(?:个)?(?:日历天|天|日)",
+            text):
+        sdt, edt = mk(*m.groups()[:3]), mk(*m.groups()[3:6])
+        n = int(m.group(7))
+        if sdt and edt and (edt - sdt).days != n:
+            flag(f"有效期天数与起止日期不符: 自{sdt}起至{edt}止日期差"
+                 f"{(edt - sdt).days}天 != 声称{n}日历天 "
+                 f"(日期差口径期满应为{sdt + timedelta(days=n)}; "
+                 f"含起算日口径为{(edt - sdt).days + 1}天, 人工确认口径)")
+    if a.deadline:
+        dl = mk(*a.deadline.split("-"))
+        for m in re.finditer(r"有效期[^。；\n]{0,12}?(\d+)\s*(?:日历天|天)", text):
+            n = int(m.group(1))
+            if n > 3650:
+                continue
+            for em in re.finditer(r"有效期(?:截止|至|到期)[^。；\n]{0,10}?" + DATE, text):
+                edt = mk(*em.groups())
+                if edt and dl and edt != dl + timedelta(days=n) \
+                        and edt != dl + timedelta(days=n - 1):
+                    flag(f"有效期截止日不符: 截止{dl}+{n}天应至"
+                         f"{dl + timedelta(days=n)}(含起算日"
+                         f"{dl + timedelta(days=n - 1)}), 文中{edt}")
+
+    for para in [p for p in re.split(r"\n\s*\n|\n", text) if p.strip()]:
+        if "业绩" in para or "证明材料" in para:
+            continue
+        chain = {}
+        for lab in ["合同签订", "开工", "竣工", "验收"]:
+            ds = [d for l, d, p, c in labelled_dates(para, [lab])
+                  if not (lab == "验收" and "竣工验收" in c)]
+            if ds:
+                chain[lab] = min(ds)
+        seq = [(l, chain[l]) for l in ["合同签订", "开工", "竣工", "验收"]
+               if l in chain]
+        for (l1, d1), (l2, d2) in zip(seq, seq[1:]):
+            if d2 < d1:
+                flag(f"日期链倒置: {l1}{d1} > {l2}{d2} | {para.strip()[:80]}")
+        done = [mk(*m.groups()) for m in re.finditer(
+            r"(?:竣工|完成)(?:日期)?(?:为|：|:)\s*" + DATE, para)]
+        done += [mk(*m.groups()) for m in re.finditer(
+            DATE + r"\s*(?:前)?(?:完成|竣工)", para)]
+        done += [mk(*m.groups()) for m in re.finditer(
+            r"计划于\s*" + DATE + r"\s*(?:完成|竣工)", para)]
+        acc = [mk(*m.groups()) for m in re.finditer(
+            r"验收(?:日期)?(?:为|：|:)\s*" + DATE, para)]
+        acc += [mk(*m.groups()) for m in re.finditer(
+            DATE + r"\s*(?:组织)?(?:竣工)?验收", para)]
+        acc += [mk(*m.groups()) for m in re.finditer(
+            r"(?:于|在)\s*" + DATE + r"\s*(?:组织)?(?:竣工)?验收", para)]
+        done = [d for d in done if d]
+        acc = [d for d in acc if d]
+        if done and acc and min(acc) < min(done):
+            flag(f"日期链倒置: 验收{min(acc)} 早于竣工/完成{min(done)} "
+                 f"| {para.strip()[:80]}")
+        start_m = re.search(r"开工(?:日期)?(?:为|：|:)\s*" + DATE, para) or \
+            re.search(r"(?:拟于|计划于|于)\s*" + DATE + r"\s*开工", para) or \
+            re.search(DATE + r"\s*开工", para)
+        if start_m and done:
+            sdt = mk(*start_m.groups())
+            durs = [int(x) for x in re.findall(
+                r"(?:总工期|工期|合同工期)[^。；\n]{0,12}?(\d+)\s*(?:个)?日历天",
+                para)]
+            if not durs:
+                all_durs = {int(x) for x in re.findall(
+                    r"(?:项目工期|总工期|合同工期)[：:\s]*(\d+)\s*(?:个)?日历天",
+                    text)}
+                durs = sorted(all_durs) if len(all_durs) == 1 else []
+            if sdt and durs:
+                span = (min(done) - sdt).days
+                if all(span not in (n, n - 1) for n in durs):
+                    flag(f"工期跨度与声称工期不符: 开工{sdt}至竣工/完成"
+                         f"{min(done)}跨度{span}天 != 声称工期{durs}日历天 "
+                         f"(提前/延后须有据, 人工确认) | {para.strip()[:80]}")
+
+    eff = mk(*a.effective.split("-")) if a.effective else None
+    if eff is None and tender:
+        m = re.search(r"合同生效日(?:期)?(?:为|：|:)\s*" + DATE, tender)
+        if m:
+            eff = mk(*m.groups())
+    deliveries = [mk(*m.groups()) for m in re.finditer(
+        r"交付日期[^。；\n]{0,10}?" + DATE, text)]
+    deliveries += [mk(*m.groups()) for m in re.finditer(
+        r"(?:于|在)\s*" + DATE + r"[^。；\n]{0,14}?交付", text)]
+    deliveries += [mk(*m.groups()) for m in re.finditer(
+        DATE + r"\s*(?:前)?(?:完成[^。；\n]{0,10}?)?交付", text)]
+    deliveries = sorted({d for d in deliveries if d})
+    rule = bool(re.search(r"不得早于合同生效", tender))
+    if deliveries and eff:
+        for d in deliveries:
+            if d < eff:
+                flag(f"设备交付日期{d}早于合同生效日期{eff} "
+                     f"({(eff - d).days}天)")
+    elif deliveries and rule:
+        print(f"未核 交付日期{deliveries} vs 合同生效日期: 招标只规定"
+              f"不得早于生效日但未给生效日期, 须喂--effective后复算")
+
     print(f"date_chain risks={risks} periods={len(periods)} "
-          f"starts={len(starts)} ends={len(ends)} chain={len(seq)}")
+          f"starts={len(starts)} ends={len(ends)}")
     return 2 if risks else 0
 
 

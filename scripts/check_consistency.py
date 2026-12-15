@@ -42,6 +42,7 @@ def main():
     ap.add_argument("file"); ap.add_argument("--limit", type=float)
     ap.add_argument("--duration", type=int); ap.add_argument("--validity", type=int)
     ap.add_argument("--project-no")
+    ap.add_argument("--tender", help="招标文本: 定额/分配逐项对照 (round15)")
     a = ap.parse_args(); lines = [re.sub(r"\s+", " ", l) for l in read_input(a.file).splitlines()]; bad = 0
     def flag(msg):
         nonlocal bad; print("RISK " + msg); bad += 1
@@ -174,7 +175,7 @@ def main():
     # claimed total (90-mine referee: counting combined 3/7 vs bare
     # 6/7; deterministic sum is exactly what the model lane misses).
     # Units are countable nouns only; money/percent/months excluded.
-    _CU = r"(人|名|台|组|套|件|场|项|个|份)"
+    _CU = r"(人|名|台|组|套|件|场|项|个|份|根|只)"
     _claimed = re.compile(
         r"(?:总人数|总数量|总清单[^，。；]{0,6}汇总数量|汇总数量|"
         r"设备合计|人员合计|班次[^，。；]{0,6}合计|培训共|共计|合计|总计)"
@@ -272,6 +273,82 @@ def main():
                 counts.append(len(names) if names else 1)
         if len(counts) >= 4:
             _count_flag(counts, int(tm.group(1)), "人", ln)
+
+    # round15 claimed-total-before enumeration: 共18件，其中A5件、B4件
+    # / 共15台，其中主馆8台... (claimed first, items after in sentence)
+    for ln in lines:
+        for cm in re.finditer(r"(?:共|合计|总计)\s*(\d+)\s*" + _CU +
+                              r"[^。；]{0,6}?(?:其中|具体包括|包括|：|:)", ln):
+            rest = ln[cm.end():].split("。")[0]
+            items = _count_items(rest, cm.group(2))
+            if len(items) >= 2:
+                _count_flag(items, int(cm.group(1)), cm.group(2), ln)
+    # round15 tax triple: 不含税A + 税额B = 含税C per nearby group
+    # (S5M10: 含税总价栏填了不含税金额, 漏税额104700). Nearest 税额
+    # line anchors the group; 不含税/含税 searched within +-4 lines.
+    def _amt(pat, ln):
+        m = re.search(pat + r"[^\d，。；]{0,10}([\d,]+(?:\.\d+)?)\s*(万元|元)", ln)
+        return money(m.group(1), m.group(2)) if m else None
+    for idx, ln in enumerate(lines):
+        tax = _amt(r"税额", ln)
+        if tax is None or tax == 0:
+            continue
+        pre = [x for x in (_amt(r"(?:优惠后)?不含税(?:金额)?", w)
+                           for w in lines[max(0, idx - 4):idx + 1])
+               if x is not None]
+        post = [x for x in (_amt(r"(?<!不)含税(?:投标)?(?:总价|金额)", w)
+                            for w in lines[idx:idx + 5]) if x is not None]
+        if pre and post:
+            # nearest group: last 不含税 at/before tax, first 含税 after
+            a_val, c_val = pre[-1], post[0]
+            if abs(a_val + tax - c_val) > Decimal("0.01"):
+                flag(f"含税复算不符: 不含税{a_val:,.2f}+税额{tax:,.2f}"
+                     f"={a_val + tax:,.2f} != 含税{c_val:,.2f} 证据 {ln[:80]}")
+    # round15 discount arithmetic: 下浮金额=基数x率, 下浮后=基数-下浮金额
+    # (S1M11: 基数10918000x5%=545900, 声称下浮500000/下浮后10400000)
+    _rate = collect(lines, r"(?:优惠下浮率|下浮率)[：:\s]*(\d+(?:\.\d+)?)\s*%")
+    _disc = collect2(lines, r"(?:优惠下浮金额|下浮金额)[^\d，。；]{0,8}([\d,]+(?:\.\d+)?)\s*(万元|元)")
+    _after = collect2(lines, r"下浮后[^，。；]{0,12}金额[^\d，。；]{0,8}([\d,]+(?:\.\d+)?)\s*(万元|元)")
+    _base = collect2(lines, r"(?:可竞争项目含税合计|下浮前[^，。；]{0,8}金额|优惠前[^，。；]{0,8}金额)[^\d，。；]{0,8}([\d,]+(?:\.\d+)?)\s*(万元|元)")
+    if _rate and _disc and _base:
+        r = Decimal(_rate[0][0]) / 100
+        base_v = money(_base[0][0], _base[0][1])
+        disc_v = money(_disc[0][0], _disc[0][1])
+        if abs(base_v * r - disc_v) > Decimal("0.01"):
+            flag(f"优惠下浮金额不符: 基数{base_v:,.2f}x{_rate[0][0]}%"
+                 f"={base_v * r:,.2f} != 声称下浮金额{disc_v:,.2f}")
+        if _after:
+            after_v = money(_after[0][0], _after[0][1])
+            if abs(base_v - disc_v - after_v) > Decimal("0.01"):
+                flag(f"下浮后金额不符: 基数{base_v:,.2f}-下浮{disc_v:,.2f}"
+                     f"={base_v - disc_v:,.2f} != 声称下浮后{after_v:,.2f}")
+
+    # round15 tender quota lane (--tender): same label+unit count in
+    # tender vs bid differing = 定额少配 (S3M16展柜36 vs 35, S4M15
+    # 动物标本展厅3 vs 2, S5M16夜间保障2 vs 1; bid-internal counting
+    # cannot see these, no claimed total). Clean-bid FP checked 5/5.
+    if a.tender:
+        def _label_counts(text):
+            out = {}
+            for m in re.finditer(r"([\u4e00-\u9fff]{2,14}?)[：:\s]*(\d+)\s*"
+                                 r"(人|名|台|组|套|件|只|场|项|个|份)", text):
+                lab = m.group(1)
+                lab = re.sub(r"(?:配置|安排|设置|配备|数量|人数)$", "", lab)
+                lab = re.sub(r"^.{0,8}?(?:配置|提供|安排|采用|列示|包括|设置|配备)",
+                             "", lab)
+                if len(lab) < 2 or re.search(
+                        r"合计|共计|总|不少于|不低于|至少|每|第|负责", lab):
+                    continue
+                if len(lab) == 2 and not re.search(r"班|厅|岗|区|组$", lab):
+                    continue
+                out.setdefault((lab, m.group(3)), set()).add(int(m.group(2)))
+            return out
+        _tq = _label_counts(read_input(a.tender))
+        _bq = _label_counts("\n".join(lines))
+        for (lab, unit) in sorted(set(_tq) & set(_bq)):
+            if _tq[(lab, unit)] != _bq[(lab, unit)]:
+                flag(f"定额对照不符: {lab} 招标{sorted(_tq[(lab, unit)])}{unit} "
+                     f"!= 标书{sorted(_bq[(lab, unit)])}{unit}")
 
     print(f"consistency issues: {bad}")
     return 2 if bad else 0
