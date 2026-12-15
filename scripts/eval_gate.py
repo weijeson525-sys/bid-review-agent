@@ -243,6 +243,14 @@ def validate_preregistration(reg):
             all(x is None or identifier(x) for x in critical)
             and len(critical) == len(set(critical)), "关键亚型登记缺失或重复")
     final_look = look_ids[-1]
+    # round23 D (Astra P0-2): claim family must contain final-look
+    # overall gain + both harmful-rate gates as primary; a cost-only
+    # family must not pass a system comparison at 100% harmful.
+    for kind in ("gain", "safety_H_N", "safety_H_B"):
+        require(any(r["id"] in primary and r["look"] == final_look
+                    and r["kind"] == kind and r["scope"] == "overall"
+                    for r in family),
+                "必需端点缺失(最终轮次overall增益/双有害率): " + kind)
     for label in critical:
         for kind in ("gain", "safety_H_N", "safety_H_B"):
             require(any(r["id"] in primary and r["look"] == final_look
@@ -517,10 +525,11 @@ def sample_flow(data, rows):
                 "not_selected" if not item["selected"] else "not_completed")
             exclusions[stage][reason] = exclusions[stage].get(reason, 0) + 1
     require(completed == {r["id"] for r in rows}, "flow.completed 与实际配对集不一致")
-    return {"counts": counts, "exclusions": exclusions, "records": flow}
+    return {"counts": counts, "exclusions": exclusions, "records": flow,
+            "selected_incomplete": sum(exclusions["not_completed"].values())}
 
 
-def truth_report(data, reg, flow):
+def truth_report(data, reg, flow, rows=()):
     """P0-3/P0-4：保留各标注者原始标签及分歧；同模型自动降级。"""
     truth = reg["truth"]
     records = data.get("truth_records")
@@ -539,9 +548,21 @@ def truth_report(data, reg, flow):
                 and identifier(record.get("final_label"))
                 and record.get("judge_model") == truth["judge_model"],
                 "真值记录未保存完整模型标识/原始标签")
-        if len(set(labels.values())) > 1:
+        require(set(labels.values()) <= {"DEFECT", "NO_DEFECT"}
+                and record.get("final_label") in ("DEFECT", "NO_DEFECT"),
+                "真值标签须为DEFECT/NO_DEFECT枚举")
+        if len(set(labels.values())) > 1 or \
+                set(labels.values()) != {record["final_label"]}:
             require(identifier(record.get("resolution")), "分歧缺少处置记录")
             disagreements.append(record)
+    # round23 D (Astra P0-4): NO_DEFECT rows cannot carry hit booleans;
+    # clean-sample alarms are false positives, not gain hits.
+    by_id = {r["id"]: r for r in rows}
+    for record in records:
+        row = by_id.get(record["id"])
+        if row is not None and record["final_label"] == "NO_DEFECT":
+            require(not row["bare"] and not row["enhanced"],
+                    "NO_DEFECT样本不得记命中: " + record["id"])
     same = truth["judge_model"] in truth["annotator_models"]
     independent = truth["independent"] and not same
     return {"independent": independent, "same_model": same,
@@ -551,7 +572,7 @@ def truth_report(data, reg, flow):
             "judge_model": truth["judge_model"]}
 
 
-def guardrail_ledger(data):
+def guardrail_ledger(data, rows=()):
     """P0-4/P0-7：O/E/T/F/M 双臂对账，严格分离 FDR 和 FPR。"""
     source = data.get("guardrails")
     require(isinstance(source, dict) and set(source) == {"bare", "enhanced"},
@@ -569,6 +590,14 @@ def guardrail_ledger(data):
                            FDR=F / E if E else None,
                            FPR=F / negatives if negatives else None,
                            FNR=M / (T + M) if T + M else None)
+    # round23 D (Astra P0-5): ledger T/M must reconcile with paired
+    # hits/misses on the defect set; fabricated/zero ledgers rejected.
+    if rows:
+        for arm in ("bare", "enhanced"):
+            hits = sum(1 for r in rows if r[arm])
+            require(result[arm]["T"] == hits
+                    and result[arm]["M"] == len(rows) - hits,
+                    "护栏账T/M与配对命中不一致: " + arm)
     return result
 
 
@@ -601,14 +630,19 @@ def cost_evidence(rows, costs, cap, alpha, limit=0.70):
     groups = cluster_groups(rows)
     squares = math.fsum((math.fsum(r["weight"] for r in g) / total) ** 2
                         for g in groups)
+    # round23 D (Astra P0-7/P1-9): normalise by cap and total weight
+    # BEFORE multiplying; subnormal caps / huge weights must not
+    # under/overflow the Hoeffding radius or means.
+    require(math.isfinite(total) and total > 0, "权重总和非有限")
     arms = {}
     for arm in ("bare", "enhanced"):
-        arms[arm] = {part: math.fsum(r["weight"] * costs[r["id"]][arm][part]
-                                      for r in rows) / total for part in ("G", "V", "B")}
+        arms[arm] = {part: math.fsum((r["weight"] / total)
+                                      * (costs[r["id"]][arm][part] / cap)
+                                      for r in rows) for part in ("G", "V", "B")}
     bare, enhanced = arms["bare"]["B"], arms["enhanced"]["B"]
-    radius = cap * math.sqrt(math.log(2 / alpha) * squares / 2)
-    lower_bare, upper_enhanced = max(0.0, bare - radius), min(cap, enhanced + radius)
-    gap = (limit * bare - enhanced) / ((1 + limit) * cap)
+    radius = math.sqrt(math.log(2 / alpha) * squares / 2)
+    lower_bare, upper_enhanced = max(0.0, bare - radius), min(1.0, enhanced + radius)
+    gap = (limit * bare - enhanced) / (1 + limit)
     p = min(1.0, 2 * math.exp(-2 * gap * gap / squares)) if gap > 0 else 1.0
     return {"arms": arms, "ratio": enhanced / bare if bare else None,
             "upper": upper_enhanced / lower_bare if lower_bare > 0 else None,
@@ -626,8 +660,8 @@ def compute_metrics(data, reg, alpha=0.05):
             or (weighting == "none" and all(r["weight"] == 1 for r in rows)
                 and not data.get("enriched")), "数据权重与预注册不一致")
     flow = sample_flow(data, rows)
-    truth = truth_report(data, reg, flow)
-    guardrails = guardrail_ledger(data)
+    truth = truth_report(data, reg, flow, rows)
+    guardrails = guardrail_ledger(data, rows)
     cap = reg["estimand"]["cost_cap"]
     costs = burden_records(data, rows, cap)
     return {"paired": summary(rows, alpha), "sample_flow": flow,
@@ -706,7 +740,12 @@ def run_gate(document):
             and identifier(snapshot["models"].get("bare"))
             and identifier(snapshot["models"].get("enhanced")), "模型快照与登记不一致")
     current = dict(snapshot)
-    current.update(code=runtime_code(), data={"looks": looks},
+    # round23 D (Astra P0-1): registration rules (family/thresholds/
+    # alpha/primary/looks) are part of the frozen data component;
+    # editing them after sealing burns the snapshot -> tuning.
+    reg_projection = {k: v for k, v in reg.items() if k != "freeze"}
+    current.update(code=runtime_code(),
+                   data={"looks": looks, "registration": reg_projection},
                    annotation_spec=reg["truth"], evaluator=EVALUATOR)
     actual = freeze_snapshot(current)
     changed = [k for k in COMPONENTS
@@ -715,6 +754,8 @@ def run_gate(document):
     family = reg["inference"]["family"]
     alpha = reg["inference"]["alpha"]
     bound_alpha = alpha / len(family)
+    require(bound_alpha > 0 and math.isfinite(math.log(1 / bound_alpha)),
+            "alpha经家族分配后下溢")
     metrics, internal, design_issues = {}, {}, []
     for plan in planned:
         look_id = plan["id"]
@@ -747,6 +788,25 @@ def run_gate(document):
               "pass" if all(g["status"] == "pass" for g in selected) else
               "insufficient_evidence")
     independence = all(m["truth"]["independent"] for m in metrics.values())
+    # round23 D (Astra P0-3/P0-6): selected-but-incomplete samples and
+    # input harmful-alert red lines block formal pass.
+    alert_breaches = []
+    for plan in planned:
+        look_id = plan["id"]
+        if metrics[look_id]["sample_flow"].get("selected_incomplete"):
+            design_issues.append({"look": look_id,
+                                  "reason": "selected_samples_incomplete"})
+        data = looks[look_id]
+        st = metrics[look_id]["paired"]
+        for name, key in (("harmful_N", "harmful_alert_rate"),
+                          ("harmful_B", "harmful_alert_rate_b")):
+            if key in data:
+                limit = data[key]
+                require(probability(limit), "有害告警线越界")
+                rate = st[name]["rate"]
+                if rate is not None and rate > limit:
+                    alert_breaches.append({"look": look_id, "metric": name,
+                                           "rate": rate, "limit": limit})
     downgrade = []
     if burned:
         downgrade.append("snapshot_changed_reclassify_as_tuning")
@@ -758,7 +818,7 @@ def run_gate(document):
         status = "insufficient_evidence"
     harmful_breaches = [g for g in gates
                        if g["kind"].startswith("safety_") and g["status"] == "fail"]
-    if harmful_breaches:
+    if harmful_breaches or alert_breaches:
         status = "fail"
     claim_type = reg["claim_population"]["type"]
     report = {"status": status, "claim_type": claim_type,
@@ -769,9 +829,10 @@ def run_gate(document):
               "downgrade_reasons": downgrade, "design_issues": design_issues,
               "family_alpha": alpha, "simultaneous_bound_alpha": bound_alpha,
               "metrics": metrics, "gates": gates,
-              "harmful_alert": {"status": "fail" if harmful_breaches else "pass",
-                                "breached_ids": [g["id"] for g in harmful_breaches]}}
-    code = 3 if harmful_breaches else {"pass": 0, "fail": 1,
+              "harmful_alert": {"status": "fail" if (harmful_breaches or alert_breaches) else "pass",
+                                "breached_ids": [g["id"] for g in harmful_breaches],
+                                "input_alert_breaches": alert_breaches}}
+    code = 3 if (harmful_breaches or alert_breaches) else {"pass": 0, "fail": 1,
                                       "insufficient_evidence": 4}[status]
     return report, code
 
@@ -803,9 +864,14 @@ def main(argv=None):
     try:
         require(len(args) == 1, "usage: eval_gate.py INPUT.json")
         report, code = run_gate(load_json(args[0]))
-    except (ValueError, TypeError, KeyError, OSError, OverflowError) as exc:
+    except (ValueError, TypeError, KeyError, OSError, ArithmeticError) as exc:
         report, code = {"status": "error", "error": str(exc)}, 2
-    print(json.dumps(report, ensure_ascii=False, indent=2, allow_nan=False))
+    try:
+        print(json.dumps(report, ensure_ascii=False, indent=2, allow_nan=False))
+    except (ValueError, TypeError) as exc:
+        print(json.dumps({"status": "error", "error": str(exc)},
+                         ensure_ascii=False))
+        return 2
     return code
 
 

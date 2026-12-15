@@ -36,6 +36,8 @@ Exit 0: 定稿候选. Exit 2: only candidates / gap remains.
 """
 import argparse
 import csv
+import math
+import unicodedata
 import re
 import sys
 
@@ -45,11 +47,23 @@ MARKER = re.compile(r"\[\[(p\.\d+|¶\d+|L\d+)\]\]")
 # round15 anchor guards: 主观分总分值在15分以下 (threshold, not a
 # total), 商务部分总分20分 (subtotal, handled as category), and
 # 考核满分100分 (performance appraisal) are not total anchors.
-ANCHOR = re.compile(r"(?:总分|分值组成|分值构成)(?:为|是)?\s*[:：]?\s*"
+ANCHOR = re.compile(r"(?:总分|满分|分值组成|分值构成)(?:为|是)?\s*[:：]?\s*"
                     r"(\d+(?:\.\d+)?)\s*分|共\s*(100)\s*分|"
-                    r"满分\s*100\s*分|累计最高得分\s*(100)\s*分|"
+                    r"累计最高得分\s*(100)\s*分|"
                     r"(?:合计|总计|共计)\s*[:：]?\s*(100)\s*分|"
                     r"评分细则\s*[（(]\s*(100)\s*分\s*[）)]")
+# round23 S07: 中文数词总分锚点（满分一百二十分）
+ANCHOR_CN = re.compile(r"(?:总分|满分)(?:为|是)?\s*[:：]?\s*"
+                       r"([零〇一二两三四五六七八九十百千]+)\s*分")
+_CN_DIG = dict(zip("零〇一二两三四五六七八九", (0,0,1,2,2,3,4,5,6,7,8,9)))
+def _cn_total(tok):
+    total = section = digit = 0
+    for ch in tok:
+        if ch in _CN_DIG: digit = _CN_DIG[ch]
+        elif ch == "千": section += (digit or 1) * 1000; digit = 0
+        elif ch == "百": section += (digit or 1) * 100; digit = 0
+        elif ch == "十": section += (digit or 1) * 10; digit = 0
+    return float(total + section + digit)
 CAT_NAME = re.compile(
     r"^(技术|商务|价格|报价|综合|商务技术|技术商务|施工组织设计|"
     r"资信|信誉|服务)(分|部分|标|评审)?$|"
@@ -89,8 +103,13 @@ def scoring_region(lines):
             bool(re.match(r"^(第[一二三四五六]章|\d+(\.\d+)*\s*\S{0,6}"
                           r"(评分|评标|评审|分值))", t))
     pool = [i for i in cands if heading_like(i)] or cands
+    # round23 S01: 演示/示例/培训评分表不得替换真实表; 平局取最早
+    real = [i for i in pool if not re.search(
+        r"演示|示例|样例|培训|模拟|例题", lines[i])]
+    if real:
+        pool = real
     start = max(pool, key=lambda i: (sum(
-        1 for ln in lines[i:i + 200] if re.search(r"\d+\s*分", ln)), i))
+        1 for ln in lines[i:i + 200] if re.search(r"\d+\s*分", ln)), -i))
     end = min(len(lines), start + 700)
     for i in range(start + 100, end):
         t = lines[i].strip()
@@ -918,7 +937,8 @@ def _parse_midcol(lines, pages):
 
 def extract(text):
     raw_lines = text.splitlines()
-    lines = [MARKER.sub("", ln) for ln in raw_lines]
+    lines = [MARKER.sub("", ln).translate(str.maketrans(
+        "０１２３４５６７８９．", "0123456789.")) for ln in raw_lines]
     region = scoring_region(lines)
     pages, page = [], "?"
     for ln in raw_lines:
@@ -931,7 +951,7 @@ def extract(text):
 
     def add_cat(name, score, i):
         name = clean_name(name)
-        if not name_ok(name) or score <= 0 or score > 100:
+        if not name_ok(name) or score <= 0 or score > 1000:
             return
         # Row identity includes line: same name+score on different
         # lines are distinct rows, not duplicates (audit H14).
@@ -943,7 +963,7 @@ def extract(text):
 
     def add_item(name, score, i):
         name = clean_name(name)
-        if score <= 0 or score > 100:
+        if score <= 0 or score > 1000:
             return
         if not name_ok(name):
             name = "条目(名待核)"
@@ -1017,7 +1037,8 @@ def extract(text):
         if not s:
             continue
         for am in ANCHOR.finditer(s):
-            if re.search(r'部分[^。；]{0,14}总分|标总分|总分值|考核|绩效', s):
+            if re.search(r'部分[^。；]{0,14}总分|标总分|总分值|考核|绩效|'
+                         r'得分满分|报价[^。；]{0,6}满分', s):
                 continue
             # round16: 考核评分总分100 (performance appraisal, not
             # tender scoring) -- context in the previous two lines.
@@ -1026,6 +1047,12 @@ def extract(text):
                     '评分标准' not in ctx and '评标' not in ctx:
                 continue
             val = float(am.group(1)) if am.group(1) else 100.0
+            if 10 <= val <= 1000:
+                anchors.append((pages[i], s[:60], val))
+        for am in ANCHOR_CN.finditer(s):  # round23 S07
+            if re.search(r'部分[^。；]{0,14}总分|考核|绩效', s):
+                continue
+            val = _cn_total(am.group(1))
             if 10 <= val <= 1000:
                 anchors.append((pages[i], s[:60], val))
         # round16: 分值比重 row under a 总分 column header:
@@ -1082,6 +1109,12 @@ def extract(text):
                 parens.append(split_m)
             for pm in parens:
                 score = float(pm.group(1))
+                # round23 S08: 本包适用上限明示时不得取区间上限
+                _ap = re.search(r"(?:本包|本标段|本项目)[^。；]{0,12}?"
+                                r"(?:仅适用|适用|上限为?|取)\s*"
+                                r"(\d+(?:\.\d+)?)\s*分", s)
+                if _ap:
+                    score = float(_ap.group(1))
                 before = clean_name(s[:pm.start()])
                 seg = re.split(r"[。；;：:]", before)[-1]
                 seg = re.sub(r"^.*[）)]", "", seg)
@@ -1100,6 +1133,10 @@ def extract(text):
                 if name_ok(name) and len(name) <= 4:
                     for j in range(i - 1, max(i - 3, -1), -1):
                         prev = clean_name(lines[j])
+                        # round23 S10: 标准单元格短语不得拼入行名
+                        if re.search(r"承诺|条件|要求|无需|不得|应当|必须",
+                                     prev):
+                            continue
                         if name_ok(prev) and len(prev) + len(name) <= 16:
                             name = prev + name
                             break
@@ -1129,8 +1166,9 @@ def extract(text):
                         if toks:
                             name = toks[0]
                             break
-                if name and not TIER.match(name) and score <= 100 and \
-                        (score <= 60 or CAT_NAME.match(name)):
+                if name and not TIER.match(name) and score <= 1000 and \
+                        (score <= 60 or CAT_NAME.match(name)
+                         or any(a[2] > 100 for a in anchors)):
                     if "满分" in s[max(0, pm.start() - 2):pm.end()] \
                             and CAT_NAME.match(name) and name not in (
                                 "投标报价", "价格分", "报价分"):
@@ -1436,8 +1474,8 @@ def extract(text):
             # numbered sub-items sit in the parent block: adjacent
             # (16 style) or spread around the parent row (10 style
             # 企业团队27 with 1..5 numbered subs before/after it)
-            if q is p or abs(q['line'] - p['line']) > 80:
-                continue
+            if q is p or abs(q['line'] - p['line']) > 6:
+                continue  # round23 S03: 无父块结构证据不删父项
             ln = lines[q['line']] if q['line'] < len(lines) else ''
             pat = (r'\d+[.、]\s*' + re.escape(q['name']) +
                    r'\s*[（(]\s*' + re.escape('%g' % q['score']) +
@@ -1457,11 +1495,9 @@ def extract(text):
                 break
         if len(acc) >= 2 and \
                 abs(sum(q['score'] for q in acc) - p['score']) < 0.01 \
-                and (len(acc) >= 3 or all(
-                    abs(q['line'] - p['line']) <= 6 for q in acc)) \
-                and (len(acc) >= 3 or any(
-                    abs(leaf_sum - p['score'] - t) < 0.01
-                    for t in gov_targets)):
+                and all(abs(q['line'] - p['line']) <= 6 for q in acc) \
+                and any(abs(leaf_sum - p['score'] - t) < 0.01
+                        for t in gov_targets):
             leaves.remove(p)
             leaf_sum -= p['score']
             break
@@ -1535,7 +1571,10 @@ def extract(text):
     if len(frag_set) >= 2 and any(
             abs(sum(sc for _, _, sc in frag_set) - t) < 0.01
             for t in targets) and not any(
-            abs(cat_sum - t) < 0.01 for t in targets):
+            abs(cat_sum - t) < 0.01 for t in targets) and not any(
+            c['name'] == n and abs(c['score'] - sc) >= 0.01
+            for _, n, sc in frag_set for c in cats):
+        # round23 S04: 同名类别冲突不得以凑齐为由覆盖
         # existing cats are fragments （部分75+部分10) that do not
         # reconcile; the fragment set does -- replace wholesale.
         cats = [{'page': pages[i], 'name': n, 'score': sc,
@@ -1575,7 +1614,9 @@ def extract(text):
         for i, ln in enumerate(lines):
             m = re.search(r'(响应报价得分|投标报价得分|报价得分)'
                           r'\s*满分\s*(\d+(?:\.\d+)?)\s*分', ln)
-            if m:
+            # round23 S05: 演示/不适用公式不得补齐缺口
+            ctx = "".join(lines[max(0, i - 2):i + 1])
+            if m and not re.search(r"演示|示例|样例|培训|不适用|仅供参考", ctx):
                 price_cand.append((i, m.group(1), float(m.group(2))))
         for i, name, score in price_cand:
             if any(abs(leaf_sum + score - t) < 0.01
@@ -1605,6 +1646,17 @@ def extract(text):
 def gate(anchors, cats, items):
     """Quantified finalization gate. Returns (final, reason)."""
     fails = []
+    # round23 S09: 数值域封闭（NaN/零/负/无穷/布尔不得过门）
+    for label, seq in (("类别", cats), ("条目", items)):
+        for x in seq:
+            v = x.get("score")
+            if type(v) is bool or not isinstance(v, (int, float)) \
+                    or not math.isfinite(v) or v <= 0:
+                fails.append(f"{label}分值非法{x.get('name')}={v!r}")
+    for a in anchors:
+        if not isinstance(a[2], (int, float)) or not math.isfinite(a[2]) \
+                or a[2] <= 0:
+            fails.append(f"锚点非法{a[2]!r}")
     anchor_vals = sorted({a[2] for a in anchors})
     if len(anchor_vals) > 1:
         # Conflicting total anchors (e.g. an example total vs the real
@@ -1634,12 +1686,27 @@ def gate(anchors, cats, items):
                if "名待核" in i["name"] or GARBLED.search(i["name"])]
     if garbled:
         fails.append(f"行名待核/乱码{len(garbled)}条：{garbled[:4]}")
+    def _ident(name):
+        # round23 S12: NFKC+零宽剥离作身份; 零宽本身另报异常
+        return unicodedata.normalize(
+            "NFKC", re.sub(r"[\u200b-\u200f\ufeff]", "", name))
+    if any(re.search(r"[\u200b-\u200f\ufeff]", i["name"]) for i in items):
+        fails.append("行名含零宽字符，须人工核")
     by_name = {}
     for i in items:
-        by_name.setdefault(i["name"], set()).add(i["score"])
+        by_name.setdefault((_ident(i["name"]), i.get("parent")),
+                           set()).add(i["score"])
     dup = [n for n, v in by_name.items() if len(v) > 1]
     if dup:
         fails.append(f"同名异分{dup[:4]}")
+    # round23 S02: 同名同分重复记录不得凑条目数/合计（父项不同除外）
+    seen_ident = {}
+    for i in items:
+        k = (_ident(i["name"]), i.get("parent"), i["score"])
+        seen_ident[k] = seen_ident.get(k, 0) + 1
+    repeated = [k[0] for k, v in seen_ident.items() if v > 1]
+    if repeated:
+        fails.append(f"同名同分重复{repeated[:4]}，独立性待核")
     return (not fails), "；".join(fails)
 
 

@@ -422,8 +422,8 @@ def main():
         return 2
     targets = [h for h in hits
                if a.all or P0A & set(_categories(h))]
+    import check_coverage as cc
     if a.report:
-        import check_coverage as cc
         report = Path(a.report).read_text(encoding="utf-8",
                                           errors="replace")
         unc = {h["id"] for h in cc.uncovered_hits(hits, report)}

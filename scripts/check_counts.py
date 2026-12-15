@@ -469,7 +469,8 @@ from fractions import Fraction
 # [1,4,5] 独立的非捕获数值表达式，避免依赖原 NUM 的捕获组编号。
 _PAIR_N = r"(?:\d+(?:\.\d+)?|[零〇一二两三四五六七八九十百千万]+)"
 _PAIR_P = (r"(?:\d+(?:\.\d+)?\s*[%％]|百分之"
-           r"(?:\d+(?:\.\d+)?|[零〇一二两三四五六七八九十百]+))")
+           r"(?:\d+(?:\.\d+)?|[零〇一二两三四五六七八九十百]+"
+           r"(?:点[零〇一二三四五六七八九]+)?))")  # round23 C10 中文小数
 _PAIR_U = r"(?:平方米|平米|亩|个|台|套|间|张|辆|名|人|处|座|栋|层)"
 _PAIR_LOW = (r"(?:不得低于|不低于|不得少于|不少于|不得小于|不小于|"
              r"至少为|至少|最低为|最低|须达到|应达到|达到|≥|>=)")
@@ -478,8 +479,8 @@ _PAIR_BOUND = (r"每|不得低于|不低于|不得少于|不少于|不得小于|
 _PAIR_SCOPE = re.compile(
     r"(?:第[一二三四五六七八九十\d]+|[一二三四五六七八九十\d]+号|"
     r"[甲乙丙丁戊己庚辛壬癸A-Z]|高|中|低)"
-    r"(?:标段|机房|项目|区|组|楼|档)"
-)
+    r"(?:标段|机房|项目|区|组|楼|档)|夜班|日班|白班|早班|晚班"
+)  # round23 C08 班次范围
 
 
 # [1,4,5] 解析阿拉伯数字及常用中文整数。
@@ -487,7 +488,9 @@ def _pair_number(token):
     token = token.strip()
     if re.fullmatch(r"\d+(?:\.\d+)?", token):
         value = Fraction(token)
-        return int(value) if value.denominator == 1 else float(value)
+        # round23 D (Astra C11): keep exact Fraction; float() here
+        # rounded 0.999...9 to 1.0 and overflowed on huge tokens.
+        return int(value) if value.denominator == 1 else value
     digits = dict(zip("零〇一二两三四五六七八九", (0, 0, 1, 2, 2, 3, 4, 5, 6, 7, 8, 9)))
     if not token or any(c not in digits and c not in "十百千万" for c in token):
         return None
@@ -508,12 +511,20 @@ def _pair_number(token):
 
 # [3,4] 精确比较及向上取整，避免百分比容差吞掉真实不足。
 def _pair_fraction(value):
+    if isinstance(value, Fraction):
+        return value
     return Fraction(str(value))
 
 
 def _pair_pct(token):
     token = token.strip()
-    return _pair_number(token[3:] if token.startswith("百分之") else token.rstrip("%％ "))
+    body = token[3:] if token.startswith("百分之") else token.rstrip("%％ ")
+    if "点" in body:  # 百分之五十点五 = 50.5 exactly
+        whole, frac = body.split("点", 1)
+        digits = dict(zip("零〇一二三四五六七八九", "00123456789"))
+        return _pair_number(whole) + Fraction(
+            int("".join(digits[c] for c in frac)), 10 ** len(frac))
+    return _pair_number(body)
 
 
 def _pair_expected(total, per_base, per_qty):
@@ -523,6 +534,10 @@ def _pair_expected(total, per_base, per_qty):
 
 # [1,3,4] 保留文本与段落位置。逗号不切句，用于句内邻近评分。
 def _pair_document(text):
+    # round23 D (Astra C10): fullwidth digits/dot/percent normalised
+    # before parsing; ５０．５％ must not truncate to ５％.
+    text = text.translate(str.maketrans(
+        "０１２３４５６７８９．％", "0123456789.%"))
     out, paragraph = [], 0
     for match in re.finditer(r"([^。；！？\n]+)([。；！？\n]*)", text):
         sent = match.group(1).strip()
@@ -550,7 +565,7 @@ def _pair_records(sents):
 
 # [1,3] 不同同类范围不能配对，例如甲区/乙区、甲档/乙档。
 def _pair_compatible(left, right):
-    for suffix in ("标段", "机房", "项目", "区", "组", "楼", "档"):
+    for suffix in ("标段", "机房", "项目", "区", "组", "楼", "档", "班"):
         a = {x for x in left["scope"] if x.endswith(suffix)}
         b = {x for x in right["scope"] if x.endswith(suffix)}
         if a and b and a.isdisjoint(b):
@@ -765,6 +780,10 @@ def _pair_count_records(rows, variants, unit):
             ]
             for pattern in patterns:
                 for match in re.finditer(pattern, row["text"]):
+                    # round23 C07: 未持证/不具备X 不得满足持证/X
+                    pre = row["text"][max(0, match.start() - 4):match.start()]
+                    if re.search(r"(?:未|不具备|不具有|没有|无|非)$", pre):
+                        continue
                     if _pair_is_fact(row, match.start("n")):
                         out.append(_pair_observation(row, match, variant))
     return _pair_unique(out)
@@ -824,8 +843,9 @@ def _pair_total_matches(total, denom):
 def _pair_base_word(raw):
     # [4] 面积单位本身就是基数词，不能剥成空串。
     raw = raw.strip()
-    if raw in ("平方米", "平米", "亩"):
-        return raw
+    if raw in ("平方米", "平米", "亩", "个", "台", "套", "间", "张",
+               "辆", "处", "座", "栋", "层", "名", "人"):
+        return raw  # round23 C12: 纯量词基数不得删空整条要求
     return re.sub(r"^(?:个|台|套|间|张|辆|处|座|栋|层|名|人)", "", raw).strip()
 
 
@@ -898,7 +918,8 @@ def extract_per_unit_reqs(tender_sents):
 def _pair_base_records(rows, base_word):
     out = []
     base = re.escape(base_word)
-    if base_word in ("平方米", "平米", "亩"):
+    if base_word in ("平方米", "平米", "亩", "个", "台", "套", "间", "张",
+                     "辆", "处", "座", "栋", "层", "名", "人"):
         patterns = [r"(?P<n>" + _PAIR_N + r")\s*" + base]
     else:
         patterns = [
@@ -930,11 +951,9 @@ def find_base_total(base_word, per_base, tender_text, bid_text):
 
 
 def _pair_role_variants(role):
-    # [5] 只放宽专职/兼职修饰，不剥掉“员”“师”等角色构词。
-    return list(dict.fromkeys(
-        x for x in (role, re.sub(r"^(?:专职|兼职)", "", role))
-        if len(x) >= 2 and x not in ("管理", "技术", "服务", "工作", "项目", "人员")
-    ))
+    # round23 D (Astra C07): 专职/兼职是资格限定，不得剥掉后互认。
+    return [role] if len(role) >= 2 and role not in (
+        "管理", "技术", "服务", "工作", "项目", "人员") else []
 
 
 def role_counts_in(role, unit_b, bid_text, bid_sents, bid_counts):
@@ -956,7 +975,15 @@ def _pair_check_ratio(tender_text, bid_text, al):
 
     for lab, minimum, ev, denom in extract_ratio_reqs(tender_sents):
         variants = subject_variants(lab)
-        parts = _pair_count_records(rows, variants, "人")
+        parts = [x for x in _pair_count_records(rows, variants, "人")
+                 if _pair_compatible(ev.row, x["row"])]  # round23 C03
+        if not parts and any(
+                re.search(r"(?:未|不具备|不具有|没有|无|非)" + re.escape(v),
+                          row["text"])
+                for row in rows for v in variants):
+            flag(("ratio_min", lab, minimum, denom, "negated_only"),
+                 f"计数复算[ratio_min] {lab}0人 标书仅有否定表述"
+                 f" < 招标要求{minimum}% 招标证据 {ev[:90]}")
         totals = _pair_total_records(rows, denom)
         for part in parts:
             scored = []
@@ -1024,6 +1051,16 @@ def _pair_check_per_unit(tender_text, bid_text, al):
             x for x in _pair_count_records(bid_rows, _pair_role_variants(role), unit)
             if _pair_compatible(ev.row, x["row"])
         ]
+        if not counts and re.match(r"^(?:专职|兼职)", role):
+            _alt = ("兼职" if role.startswith("专职") else "专职") + role[2:]
+            if any(_alt in row["text"] for row in bid_rows):
+                _key = ("per_unit", per_base, base, qty, unit, role, "substitute_only")
+                if _key not in emitted:
+                    emitted.add(_key)
+                    al.flag("per_unit",
+                            f"计数复算[per_unit] 每{per_base}{base}配{qty}{unit}{role} "
+                            f"标书仅有{_alt}，{role}配0{unit} 招标证据 {ev[:90]}",
+                            key=_key)
         for count in counts:
             # 先按标书内局部位置配对，不能先按某个招标总数筛选后远距离拼接。
             best_bid = _pair_best([
@@ -1033,8 +1070,12 @@ def _pair_check_per_unit(tender_text, bid_text, al):
                 # 有局部招标总数时，用其区分同角色的不同要求。
                 # 平分候选部分属于其他要求时，归属不清，保守不报。
                 if tender_values and any(x["n"] not in tender_values for x in best_bid):
-                    continue
-                bases, source = best_bid, "标书"
+                    # round23 D (Astra C05): self-reported base conflicting
+                    # with tender must not silence the check; judge by
+                    # tender base (conflict visible in evidence).
+                    bases, source = local_tender, "招标(标书基数冲突)"
+                else:
+                    bases, source = best_bid, "标书"
             else:
                 bases, source = local_tender, "招标"
             if not bases:
@@ -1433,7 +1474,11 @@ def _old_check_ratio_per(tender_text, bid_text, bid_sents, tender_sents, bid_cou
         # Flag only the best pairing; a satisfying total scoring within
         # 15 of best makes it ambiguous -> no flag (anti-拼凑 guard).
         parts = []
+        _ev_scope = set(re.findall(r"[甲乙丙丁戊己庚辛壬癸]区|第\d+区|夜班|日班", ev))
         for idx, (bs, bloc) in enumerate(bid_sents):
+            _bs_scope = set(re.findall(r"[甲乙丙丁戊己庚辛壬癸]区|第\d+区|夜班|日班", bs))
+            if _ev_scope and _bs_scope and _ev_scope.isdisjoint(_bs_scope):
+                continue  # round23 C03 old lane
             if any(v in bs for v in variants):
                 for v in _old_part_counts_in(bs, variants):
                     parts.append((idx, v, bs, bloc))
@@ -1558,6 +1603,15 @@ def lane_tender(tender_text, bid_text, bid_sents, al):
                 seg = seg[seg.find(core):]
             parts = [(l, x) for l, x, u, *_ in labelled_counts(seg, unit)
                      if l != lab and not re.search(r"总人数|总数|合计|共计", l)]
+            # round23 D (Astra C04): 其中子集非穷尽清单; direct total
+            # already satisfying the quota must not be overridden.
+            direct = [x for l, x, u, *_ in labelled_counts(seg, unit)
+                      if l == lab]
+            exhaustive = bool(re.search(r"全部由|均由|由.{0,30}组成|构成如下", seg))
+            if direct and max(direct) >= v:
+                continue
+            if "其中" in seg and not exhaustive:
+                continue
             if len(parts) >= 2 and sum(x for _, x in parts) < v:
                 al.flag("quota_min_parts",
                         f"计数复算[quota_min_parts] {lab}招标要求不少于{v}{unit} "
@@ -1576,14 +1630,20 @@ def lane_tender(tender_text, bid_text, bid_sents, al):
     _seen, _items = set(), []
     for _it in al.items:
         if _it["subtype"] in ("ratio_min", "per_unit"):
-            _head = _it["msg"].split("证据")[0]
+            _head = _it["msg"].split(" 证据 ")[0]  # round23 C02: 业务名含证据不截断
             _k = (_it["subtype"], tuple(re.findall(r"\d+(?:\.\d+)?", _head)))
             # 同要求同分母/同基数只保留首报(位置车道优先), 防错配分子/
             # 角色数重复报警; 同主体不同分母仍分别报。
-            _m = re.search(r"\] (.+?)\d+(?:\.\d+)?人/总数(\d+)人.*?"
+            _m = re.search(r"\] (.+?)(\d+(?:\.\d+)?)人/总数(\d+)人.*?"
                            r"(?:不低于|要求)(\d+(?:\.\d+)?)%", _head)
             if _m:
-                _k = ("ratio_grp", _m.group(1), _m.group(2), _m.group(3))
+                # round23 C01: numerator+scope in key; distinct zones
+                # with same subject/denominator/threshold stay separate.
+                _scope = re.findall(r"[甲乙丙丁戊己庚辛壬癸]区|夜班|日班|"
+                                    r"第\d+区", _it["msg"])
+                _k = ("ratio_grp", _m.group(1), float(_m.group(2)),
+                      float(_m.group(3)), float(_m.group(4)),
+                      tuple(sorted(set(_scope))))
             _m = re.search(r"\] 每(\d+)(.+?)配(\d+)\S+?(\S+?) 基数总数(\d+)",
                            _head)
             if _m:
