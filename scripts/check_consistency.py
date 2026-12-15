@@ -56,21 +56,36 @@ def main():
     def _is_component(t):
         v, u, loc, ev = t
         i = ev.find(v)
-        span = ev[:i] if i >= 0 else ev
-        return bool(re.search(r"暂列|暂估|保证金|下浮|优惠", span))
+        span = ev[max(0,i-16):i] if i >= 0 else ev
+        # round17: 税额/合价/单价/分项/基数 spans are components, not
+        # totals (R1 税额50000 and R5 该项合价300000 were grabbed as
+        # competing totals, drowning the real quote alarm in noise)
+        return bool(re.search(
+            r"暂列|暂估|保证金|下浮|优惠|税额|合价|单价|分项|基数|该项|"
+            r"不含税|计税基础", span))
     totals = [t for t in totals if not _is_component(t)]
     vals = {money(v, u) for v, u, _, _ in totals}
     if len(vals) > 1: flag(f"总价不唯一（元）: {sorted(vals)} 证据 {totals}")
     if a.limit and vals and max(vals) > Decimal(str(a.limit)):
         flag(f"超最高限价: {max(vals):,.2f}元 > {a.limit:,.2f}元")
-    subs = collect2(lines, r"分项(?:报价)?(?:汇总|合计)[^\d，。；]{0,10}([\d,]+(?:\.\d+)?)\s*(万元|元)")
+    # round17: a partial 分项合计 legitimately differs from 总价;
+    # comparing them was a spurious alarm that also mis-named the
+    # mine (R3/R9). Only 全部分项/分项报价合计 claims must equal
+    # total; partial sums are checked against their enumerated
+    # parts in the quote lane below.
+    subs = collect2(lines, r"(?:全部分项|分项报价)(?:汇总|合计)[^\d，。；]{0,10}([\d,]+(?:\.\d+)?)\s*(万元|元)")
     for v, u, loc, _e in subs:
         if vals and money(v, u) not in vals:
-            flag(f"分项汇总 {v}{u}（={money(v, u)}元） != 总价 {sorted(vals)}元")
-    fees = collect2(lines, r"[\u4e00-\u9fff]{2,8}费[：:]\s*([\d,]+(?:\.\d+)?)\s*(万元|元)")
-    part_vals = [money(v, u) for v, u, _, _ in fees]
-    if len(part_vals) >= 2 and vals and abs(sum(part_vals) - min(vals)) > Decimal("0.01") and abs(sum(part_vals) - max(vals)) > Decimal("0.01"):
-        flag(f"分项合计 {sum(part_vals):,.2f} != 总价 {sorted(vals)} (分项 {part_vals})")
+            flag(f"报价复算[amount_sum] 全部分项合计 {v}{u}（={money(v, u)}元） != 总价 {sorted(vals)}元 @{loc}")
+    fee_parts = []
+    _fee_re = re.compile(r"([\u4e00-\u9fff]{2,10}费)[：:]\s*([\d,]+(?:\.\d+)?)\s*(万元|元)")
+    for _ln in lines:
+        for _fm in _fee_re.finditer(_ln):
+            fee_parts.append((_fm.group(1), money(_fm.group(2), _fm.group(3))))
+    part_vals = [v for _k, v in fee_parts]
+    if len(part_vals) >= 2 and vals and abs(sum(part_vals) - min(vals)) > Decimal("1") and abs(sum(part_vals) - max(vals)) > Decimal("1"):
+        _detail = ";".join(f"{k}={v:,.0f}元" for k, v in fee_parts)
+        flag(f"报价复算[amount_sum] 分项[{_detail}] 复算合计{sum(part_vals):,.0f}元 != 总价 {sorted(vals)}元")
     # v1.14.0 round12: 分项表/枚举式万元分项 (旧版只认「X费：N元」,
     # 表格行 |1|名称|186| 与「名称186万元」枚举全漏, 合计雷脚本盲)
     def parts_sum_check(label, parts):
@@ -322,6 +337,245 @@ def main():
             if abs(base_v - disc_v - after_v) > Decimal("0.01"):
                 flag(f"下浮后金额不符: 基数{base_v:,.2f}-下浮{disc_v:,.2f}"
                      f"={base_v - disc_v:,.2f} != 声称下浮后{after_v:,.2f}")
+
+    # round17 quote lane: sentence-form quote arithmetic. Round16
+    # referee scored quote scripts 1/32 -- alarms did not name the
+    # mine and candidate recall missed lines. Root causes measured
+    # on R1-R9: parts are sentence enumerations (A费128000元，B费
+    # 96500元，三项合计302000元), tax errors are rate errors (triple
+    # sum self-consistent), discount bases wear many labels
+    # （基数/基准报价/以X元作为优惠计算基数）, unit-price is prose
+    # （数量24套，单价3850元，合价90000元）. Every alarm now names
+    # subtype + each part label=value + recomputed vs claimed +
+    # diff, so a judge/human can match it to the exact line.
+    _AMT = r"([\d,]+(?:\.\d+)?)\s*(万元|元)"
+    _sentences = []
+    for _ln in lines:
+        _loc_m = MARKER.search(_ln)
+        _loc = _loc_m.group(1) if _loc_m else "?"
+        for _s in re.split(r"。", _ln):
+            if _s.strip():
+                _sentences.append((_s.strip(), _loc))
+    _qseen = set()
+    def _qflag(key, msg):
+        if key in _qseen:
+            return
+        _qseen.add(key)
+        flag(msg)
+    def _fmt(d):
+        return f"{d:,.2f}".rstrip("0").rstrip(".")
+    # (q1) amount_sum: enumerated labelled parts vs claimed 合计/总计
+    # in same or following sentence.
+    _part_re = re.compile(
+        r"([\u4e00-\u9fffA-Za-z0-9及与]{2,18}?(?:费|费用|加工|服务|施工|"
+        r"采购|安装|调试|制作|金额|价款|款项|报价))"
+        r"(?:为|是|：|:)?\s*" + _AMT)
+    _claim_re = re.compile(
+        r"(?:分项(?:金额|报价)?合计|三项合计|四项合计|五项合计|两项合计|"
+        r"各项合计|费用合计|金额合计|合计金额|汇总金额|分项汇总|报价汇总|"
+        r"合计|总计)(?:金额)?(?:为|是|：|:)?\s*" + _AMT)
+    for _i, (_s, _loc) in enumerate(_sentences):
+        _cm = _claim_re.search(_s)
+        if not _cm:
+            continue
+        # count claims （合计30个巡更点） are not money claims; single
+        # chars 台/套/人 in the window are not (配套施工费, round17 R7)
+        if re.search(r"税额|含税|不含税|人数|数量", _s[:_cm.start()][-12:]) \
+                or re.search(r"\d\s*(?:台|套|人|个|件|组)\s*$",
+                             _s[:_cm.start()]):
+            continue
+        _claimed = money(_cm.group(1), _cm.group(2))
+        _cnt_m = re.search(r"([一二三四五六七八九十两])(?:个)?(?:分项|项|部分)",
+                           _s[:_cm.start() + 4])
+        _cnt = {"一":1,"两":2,"二":2,"三":3,"四":4,"五":5,"六":6,
+                "七":7,"八":8,"九":9,"十":10}.get(_cnt_m.group(1)) if _cnt_m else None
+        _back = 4
+        _window = "。".join(x[0] for x in
+                            _sentences[max(0, _i - _back):_i])
+        _window = (_window + "。" if _window else "") + _s[:_cm.start()]
+        _parts = []
+        for _pm in _part_re.finditer(_window):
+            _lab = re.sub(r"^.*?(?:其中|包括|如下|为|：|:|，|；|、)", "",
+                          _pm.group(1))
+            if re.search(r"合计|总计|总价|税额|含税|不含税|基数|优惠|下浮|"
+                         r"合价|单价|投标报价|总报价", _lab):
+                continue
+            _parts.append((_pm.start(), _lab,
+                           money(_pm.group(2), _pm.group(3))))
+        # parts stated as 合价 in a qty/unit enumeration
+        for _hm in re.finditer(r"合价(?:为|是|：|:)?\s*" + _AMT, _window):
+            _seg = _window[max(0, _hm.start() - 40):_hm.start()]
+            _lab_m = re.search(r"([\u4e00-\u9fffA-Za-z0-9及与]{2,16})"
+                               r"(?:\d+\s*(?:台|套|卷|个|件|组)|，|；|、|：|:)",
+                               _seg)
+            _parts.append((_hm.start(),
+                           (_lab_m.group(1) if _lab_m else "合价分项"),
+                           money(_hm.group(1), _hm.group(2))))
+        _fen = re.search(r"分别为([^。；]+)", _window)
+        if _fen:
+            for _am in re.finditer(_AMT, _fen.group(1)):
+                _parts.append((_fen.start(), "分项金额",
+                               money(_am.group(1), _am.group(2))))
+        # position order (round17: 合价 parts appended after labelled
+        # parts broke last-N selection), dedupe label=value restated
+        _parts.sort(key=lambda x: x[0])
+        _seen_p, _uniq = set(), []
+        for _pos, _lab, _v in _parts:
+            if (_lab, _v) in _seen_p:
+                continue
+            _seen_p.add((_lab, _v))
+            _uniq.append((_lab, _v))
+        _parts = _uniq
+        if _cnt and len(_parts) > _cnt:
+            _parts = _parts[-_cnt:]
+        if len(_parts) >= 2:
+            _sum = sum(v for _, v in _parts)
+            # no count word: window may hold unrelated amounts, so
+            # only flag near-miss arithmetic (claimed within 20%)
+            _near = _cnt or (_claimed and
+                             abs(_sum - _claimed) <= _claimed / 5)
+            if _near and abs(_sum - _claimed) > Decimal("1"):
+                _detail = ";".join(f"{k}={_fmt(v)}元" for k, v in _parts)
+                _qflag(("amount_sum", _detail, str(_claimed)),
+                       f"报价复算[amount_sum] 分项[{_detail}] 复算合计"
+                       f"{_fmt(_sum)}元 != 声称合计{_fmt(_claimed)}元 "
+                       f"差额{_fmt(_sum - _claimed)}元 @{_loc} "
+                       f"证据 {_s[:90]}")
+    # (q1b) markdown table amount_sum: |名称|金额| rows + |合计|金额|
+    _tbl_parts = []
+    for _ln in lines:
+        _cells = [c.strip() for c in _ln.strip().strip("|").split("|")]
+        if len(_cells) == 2 and _ln.strip().startswith("|"):
+            _nm = re.fullmatch(r"([\d,]+(?:\.\d+)?)\s*(万元|元)?",
+                               _cells[1])
+            if not _nm:
+                continue
+            _v = money(_nm.group(1), _nm.group(2) or "元")
+            if re.search(r"合计|总计|总价", _cells[0]):
+                if len(_tbl_parts) >= 2:
+                    _sum = sum(v for _, v in _tbl_parts)
+                    if abs(_sum - _v) > Decimal("1"):
+                        _detail = ";".join(
+                            f"{k}={_fmt(v)}元" for k, v in _tbl_parts)
+                        _qflag(("amount_sum_tbl", _detail, str(_v)),
+                               f"报价复算[amount_sum] 表格分项[{_detail}] "
+                               f"复算合计{_fmt(_sum)}元 != 声称合计"
+                               f"{_fmt(_v)}元 差额{_fmt(_sum - _v)}元 "
+                               f"证据 {_ln[:90]}")
+                _tbl_parts = []
+            elif not re.search(r"名称|项目|分项|序号", _cells[0]):
+                _tbl_parts.append((_cells[0], _v))
+        elif _ln.strip() and not _ln.strip().startswith("|"):
+            _tbl_parts = []
+    # (q2) unit_price: prose qty x unit price vs claimed 合价， plus
+    # markdown table rows |名称|数量|单价|合价|. Tolerance covers
+    # unit-price rounding (qty x 0.005 + 0.5 yuan).
+    _up_re = re.compile(
+        r"(\d+(?:\.\d+)?)\s*(套|台|卷|个|件|组|项|平方米|米|人|份)"
+        r"[^。；]{0,30}?单价(?:为|是|：|:)?\s*" + _AMT +
+        r"(?:\s*/\s*[\u4e00-\u9fff]+)?[^。；]{0,30}?"
+        r"(?:合价|总价|金额)(?:填写为|列示为|为|是|：|:)?\s*" + _AMT)
+    for _s, _loc in _sentences:
+        for _m in _up_re.finditer(_s):
+            _qty = Decimal(_m.group(1))
+            _unit = money(_m.group(3), _m.group(4))
+            _claimed = money(_m.group(5), _m.group(6))
+            _calc = _qty * _unit
+            if abs(_calc - _claimed) > _qty * Decimal("0.005") + Decimal("0.5"):
+                _qflag(("unit_price", str(_qty), str(_unit), str(_claimed)),
+                       f"报价复算[unit_price] 数量{_fmt(_qty)}{_m.group(2)}"
+                       f"x单价{_fmt(_unit)}元 复算合价{_fmt(_calc)}元 != "
+                       f"声称合价{_fmt(_claimed)}元 "
+                       f"差额{_fmt(_calc - _claimed)}元 @{_loc} "
+                       f"证据 {_s[:90]}")
+    for _ln in lines:
+        _cells = [c.strip() for c in _ln.strip().strip("|").split("|")]
+        if len(_cells) >= 4 and _ln.strip().startswith("|"):
+            _nums = []
+            for _c in _cells[1:]:
+                _nm = re.fullmatch(r"([\d,]+(?:\.\d+)?)\s*(万元|元)?", _c)
+                _nums.append(money(_nm.group(1), _nm.group(2) or "元")
+                             if _nm else None)
+            if len(_nums) >= 3 and all(v is not None for v in _nums[-3:]):
+                _qty, _unit, _claimed = _nums[-3], _nums[-2], _nums[-1]
+                if _qty == int(_qty) and _qty <= 100000 and \
+                        abs(_qty * _unit - _claimed) > \
+                        _qty * Decimal("0.005") + Decimal("0.5"):
+                    _qflag(("unit_price_tbl", _ln[:60]),
+                           f"报价复算[unit_price] 表格行[{_cells[0]}] "
+                           f"数量{_fmt(_qty)}x单价{_fmt(_unit)}元 "
+                           f"复算合价{_fmt(_qty * _unit)}元 != 声称合价"
+                           f"{_fmt(_claimed)}元 证据 {_ln[:90]}")
+    # (q3) tax rate: net x rate vs claimed 税额 / 含税价. The old
+    # triple check passes when 税额+不含税=含税 but rate is wrong
+    # (round16 tax mines were exactly this shape).
+    for _ti, (_s, _loc) in enumerate(_sentences):
+        _rm = re.search(r"税率(?:为|是|：|:)?\s*(\d+(?:\.\d+)?)\s*%", _s)
+        if not _rm:
+            continue
+        _net_m = re.search(r"(?:不含税(?:金额|报价|价)?|计税基础|计税金额)"
+                           r"(?:为|是|：|:)?\s*" + _AMT, _s)
+        if not _net_m:
+            continue
+        _net = money(_net_m.group(1), _net_m.group(2))
+        _rate = Decimal(_rm.group(1)) / 100
+        _tax_win = _s + ("。" + _sentences[_ti + 1][0]
+                         if _ti + 1 < len(_sentences) else "")
+        _tax_m = re.search(r"(?:应缴税额|税额)(?:为|是|：|:)?\s*" + _AMT, _tax_win)
+        if _tax_m:
+            _tax = money(_tax_m.group(1), _tax_m.group(2))
+            if abs(_net * _rate - _tax) > Decimal("1"):
+                _qflag(("tax", str(_net), _rm.group(1), str(_tax)),
+                       f"报价复算[tax] 不含税{_fmt(_net)}元x税率"
+                       f"{_rm.group(1)}% 复算税额{_fmt(_net * _rate)}元 "
+                       f"!= 声称税额{_fmt(_tax)}元 "
+                       f"差额{_fmt(_net * _rate - _tax)}元 @{_loc} "
+                       f"证据 {_s[:90]}")
+        _gross_m = re.search(r"(?<!不)含税(?:投标)?(?:总价|金额|报价|价)"
+                             r"(?:为|是|：|:)?\s*" + _AMT, _tax_win)
+        if _gross_m:
+            _gross = money(_gross_m.group(1), _gross_m.group(2))
+            if abs(_net * (1 + _rate) - _gross) > Decimal("1"):
+                _qflag(("tax_gross", str(_net), _rm.group(1), str(_gross)),
+                       f"报价复算[tax] 不含税{_fmt(_net)}元x(1+税率"
+                       f"{_rm.group(1)}%) 复算含税价"
+                       f"{_fmt(_net * (1 + _rate))}元 != 声称含税价"
+                       f"{_fmt(_gross)}元 @{_loc} 证据 {_s[:90]}")
+    # (q4) discount: base x (1-rate) vs claimed 优惠后/下浮后 price,
+    # across same or adjacent sentence. Base labels vary widely.
+    for _i, (_s, _loc) in enumerate(_sentences):
+        _win = _s + ("。" + _sentences[_i + 1][0]
+                     if _i + 1 < len(_sentences) else "")
+        if not re.search(r"下浮|优惠", _win):
+            continue
+        _after_m = re.search(
+            r"(?:优惠后|下浮后)(?:的)?(?:最终|合同)?(?:报价|价格|金额|投标报价)?"
+            r"(?:填写为|为|是|：|:)?\s*" + _AMT, _win)
+        _rate_m = re.search(
+            r"(?:下浮率|优惠下浮率|下浮比例|优惠率|给予|统一下浮|下浮|优惠)"
+            r"[^，。；%]{0,12}?(\d+(?:\.\d+)?)\s*%", _win)
+        if not _after_m or not _rate_m:
+            continue
+        _base_m = re.search(
+            r"(?:报价基数|计算基数|优惠计算基数|原报价基数|基准报价|基础报价|合同报价基数|"
+            r"下浮前(?:金额|报价)?|优惠前(?:金额|报价)?)"
+            r"(?:为|是|：|:)?\s*" + _AMT, _win) or re.search(
+            r"以(?:人民币)?\s*" + _AMT + r"\s*(?:元)?作为[^，。；]{0,16}基数", _win) \
+            or re.search(r"以\s*" + _AMT + r"\s*为(?:计算)?基数", _win) \
+            or re.search(r"(?:基数|基准报价)[^，。；]{0,8}?" + _AMT, _win)
+        if not _base_m:
+            continue
+        _base = money(_base_m.group(1), _base_m.group(2))
+        _after = money(_after_m.group(1), _after_m.group(2))
+        _rate = Decimal(_rate_m.group(1)) / 100
+        _calc = _base * (1 - _rate)
+        if abs(_calc - _after) > Decimal("1"):
+            _qflag(("discount", str(_base), _rate_m.group(1), str(_after)),
+                   f"报价复算[discount] 基数{_fmt(_base)}元x(1-下浮率"
+                   f"{_rate_m.group(1)}%) 复算优惠后价{_fmt(_calc)}元 "
+                   f"!= 声称优惠后价{_fmt(_after)}元 "
+                   f"差额{_fmt(_calc - _after)}元 @{_loc} "
+                   f"证据 {_s[:90]}")
 
     # round15 tender quota lane (--tender): same label+unit count in
     # tender vs bid differing = 定额少配 (S3M16展柜36 vs 35, S4M15

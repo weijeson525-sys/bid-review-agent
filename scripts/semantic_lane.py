@@ -1158,6 +1158,75 @@ def derive_clauses(tender):
     return derive_clause_pool(tender)[0]
 
 
+# round17 P2 judging-burden governance. Round16 retained wide noise
+# at P2 instead of dropping it (true-obligation loss 15% -> 1.1%),
+# but the P2 pool grew to 9653/54 docs and every clause is judged
+# with the full tender+bid resent per batch. P2 findings never alarm
+# or trigger exit 2, so full judging is audit value, not gate value.
+# Priority mode judges the highest-risk fraction in full, a
+# deterministic hash sample of the rest (audit), and records the
+# remainder as explicitly deferred -- never silently skipped, ids
+# and scores stay in the output for later full runs.
+_P2_HIGH = re.compile(
+    r"违约|付款|质保金|保证金|期限|截止|证书|检测报告|证明材料|"
+    r"签章|盖章|签字|承诺|声明|不得|禁止|无效|废标|资格|业绩|"
+    r"★|▲|须提供|应提供|须提交|应提交|赔偿|罚款|解除合同")
+_P2_NUM = re.compile(r"\d+(?:\.\d+)?\s*(?:%|元|万元|天|日|个月|年|人|台|套|份)")
+_P2_LOW_REASON = {"评分描述", "表单残留", "政策背景", "文件组成",
+                  "标题残留", "定义解释"}
+
+
+def p2_priority(clause):
+    """Risk score for a P2 clause: higher = judge first."""
+    t = clause.get("text", "")
+    score = 0
+    score += 3 * len(_P2_HIGH.findall(t))
+    score += 2 * min(len(_P2_NUM.findall(t)), 4)
+    # round17 labelled P2 (fresh+fresh2, n=300): contract-party
+    # subjects and payment/breach terms are the strongest true-
+    # obligation signals (precision 75-86%); 投标人/供应商 alone is
+    # noise-leaning (36-38%), scoring text is near-pure noise.
+    if re.search(r"乙方|甲方|承包人|发包人", t):
+        score += 6
+    if re.search(r"付款|违约|赔偿|质保", t):
+        score += 6
+    if re.search(r"提供|提交", t):
+        score += 2
+    if re.search(r"得分|分值|主观分|客观分|评分标准|评分办法", t):
+        score -= 6
+    if re.search(r"须|应|必须|应当", t):
+        score += 2
+    reason = clause.get("disposition_reason", "")
+    if reason in _P2_LOW_REASON:
+        score -= 4
+    if reason in ("他方主体", "投标人作宾语", "碎片", ""):
+        score += 2  # labelled P2 pools: these skew true-obligation
+    if len(t) < 25:
+        score -= 2  # fragments rarely carry a judgeable duty alone
+    return score
+
+
+def select_p2(clauses, fraction=0.35, sample_rate=0.10):
+    """(judge, deferred) for P2 clauses under priority mode.
+    Top `fraction` by p2_priority judged in full; deterministic
+    hash sample of the remainder judged for audit; rest deferred
+    with p2_priority recorded on each clause."""
+    import hashlib
+    ranked = sorted(clauses, key=lambda c: (-p2_priority(c), c["id"]))
+    for c in ranked:
+        c["p2_priority"] = p2_priority(c)
+    n_top = int(len(ranked) * fraction + 0.999)
+    judge, deferred = ranked[:n_top], []
+    for c in ranked[n_top:]:
+        h = int(hashlib.md5(c["text"].encode()).hexdigest()[:8], 16)
+        if sample_rate > 0 and h % 1000 < sample_rate * 1000:
+            c["p2_sampled"] = True
+            judge.append(c)
+        else:
+            deferred.append(c)
+    return judge, deferred
+
+
 def _dedup_recs(recs):
     """Near-duplicate dedup (same obligation restated in two
     articles): char-bigram Jaccard > 0.60 keeps the longer statement
@@ -1378,6 +1447,16 @@ def main():
                     help="不加通用条款清单")
     ap.add_argument("--generic-all", action="store_true",
                     help="通用条款19条全量无条件判定（关闭按招标信号裁剪）")
+    ap.add_argument("--p2-mode", choices=("full", "priority"),
+                    default="full",
+                    help="P2判定负担治理：full全判（默认）；priority"
+                         "高优先全判+余下抽样审计+其余显式deferred")
+    ap.add_argument("--p2-fraction", type=float, default=0.5,
+                    help="priority模式P2全判比例（按p2_priority排序）")
+    ap.add_argument("--p2-sample-rate", type=float, default=0.10,
+                    help="priority模式P2余下确定性抽样率")
+    ap.add_argument("--p2-batch", type=int, default=25,
+                    help="P2粗判批大小（每批重发招标+标书，大批省重发）")
     a = ap.parse_args()
 
     tender = open(a.tender, encoding="utf-8", errors="replace").read()
@@ -1409,9 +1488,30 @@ def main():
         print("条款 id 为空或重号，覆盖清点会被冒充，拒绝判定: %s" % _ids,
               file=sys.stderr)
         return 2
-    if a.batch <= 0 or a.chunk_chars < 0:
-        print("--batch 须>0、--chunk-chars 须>=0", file=sys.stderr)
+    if a.batch <= 0 or a.chunk_chars < 0 or a.p2_batch <= 0 \
+            or not (0 < a.p2_fraction <= 1) \
+            or not (0 <= a.p2_sample_rate <= 1):
+        print("--batch/--p2-batch 须>0、--chunk-chars 须>=0、"
+              "--p2-fraction (0,1]、--p2-sample-rate [0,1]",
+              file=sys.stderr)
         return 2
+    # round17 P2 priority selection (alarm-grade always full)
+    p2_deferred = []
+    if a.p2_mode == "priority":
+        _alarm = [c for c in clauses if c.get("grade") != "P2"]
+        _p2 = [c for c in clauses if c.get("grade") == "P2"]
+        _judge_p2, p2_deferred = select_p2(
+            _p2, fraction=a.p2_fraction,
+            sample_rate=a.p2_sample_rate)
+        print("[semantic] p2 priority: pool=%d judge=%d "
+              "(top %.0f%% + sample %.0f%%) deferred=%d"
+              % (len(_p2), len(_judge_p2), a.p2_fraction * 100,
+                 a.p2_sample_rate * 100, len(p2_deferred)),
+              file=sys.stderr)
+        clauses_all = clauses
+        clauses = _alarm + _judge_p2
+    else:
+        clauses_all = clauses
     for rec in pruning["skipped"] + pruning["downgraded"] + \
             pruning["narrowed"]:
         print("[generic-prune] %s %s: %s"
@@ -1425,9 +1525,19 @@ def main():
 
     chunk_chars = a.chunk_chars or (3000 if len(bid) > 30000 else 0)
     findings, secs, rmap_all = [], [], {}
+    # batch plan: alarm-grade at --batch, P2 coarse at --p2-batch
+    # (each batch resends tender+bid, so P2 batch size is the main
+    # burden lever after selection)
+    _plan = []
+    for _grp, _bs in (([c for c in clauses if c.get("grade") != "P2"],
+                       a.batch),
+                      ([c for c in clauses if c.get("grade") == "P2"],
+                       a.p2_batch)):
+        for _i in range(0, len(_grp), _bs):
+            _plan.append(_grp[_i:_i + _bs])
     try:
-        for i in range(0, len(clauses), a.batch):
-            batch = clauses[i:i + a.batch]
+        for _bi, batch in enumerate(_plan):
+            i = _bi * a.batch
             if chunk_chars:
                 got, sec, rmap = judge_batch_chunked(
                     tender, bid, batch, chunk_chars=chunk_chars)
@@ -1534,10 +1644,15 @@ def main():
                 noted += 1
             else:
                 bad += 1
-    summary = {"clauses": len(clauses),
-               "grades": dict(Counter(c.get("grade", "-") for c in clauses)),
+    summary = {"clauses": len(clauses_all),
+               "clauses_judged": len(clauses),
+               "p2_mode": a.p2_mode,
+               "p2_deferred": len(p2_deferred),
+               "p2_deferred_ids": [c["id"] for c in p2_deferred],
+               "grades": dict(Counter(c.get("grade", "-")
+                                      for c in clauses_all)),
                "dispositions": dict(Counter(
-                   c.get("disposition", "-") for c in clauses)),
+                   c.get("disposition", "-") for c in clauses_all)),
                "findings": len(findings),
                "missing_ids": missing, "extra_ids": extra, "dup_ids": dup,
                "verdicts": dict(Counter(f["verdict"] for f in findings)),
@@ -1549,8 +1664,8 @@ def main():
                "generic_pruning": pruning,
                "pool_secs": secs, "chunk_chars": chunk_chars,
                "bid_chars": len(bid)}
-    out = {"summary": summary, "clauses": clauses, "findings": findings,
-           "retrieval": rmap_all}
+    out = {"summary": summary, "clauses": clauses_all,
+           "findings": findings, "retrieval": rmap_all}
     if a.out:
         with open(a.out, "w", encoding="utf-8") as fh:
             json.dump(out, fh, ensure_ascii=False, indent=1)

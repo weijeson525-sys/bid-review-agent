@@ -61,6 +61,10 @@ CASES = [
     # round16 C: mid-column score lane + F180 type-mismatch flag
     ("score_matrix.py", "scorecol-midcol.txt", 0),
     ("vote_merge.py", ["vote-type-a.json", "vote-type-b.json"], 2),
+    # round17 quote lane: sentence amount_sum/unit_price/tax-rate/
+    # discount named alarms; self-consistent version stays silent
+    ("check_consistency.py", "quote-lane-bad.txt", 2),
+    ("check_consistency.py", "quote-lane-good.txt", 0),
 ]
 
 

@@ -36,9 +36,18 @@ def bigrams(s):
 
 
 def top(query, items, k=3):
+    # round17: shared numbers are the strongest mine-matching signal
+    # (quote alarms now name part values/recomputed totals); weight
+    # them 5x so the naming alarm outranks generic bigram neighbours
+    # that crowded it out of top3 (quote script referee 1/32).
     q = bigrams(query)
-    scored = [(len(q & bigrams(it["text"])), it) for it in items]
-    scored = [x for x in scored if x[0]]
+    qnum = {x for x in q if x[0].isdigit()}
+    scored = []
+    for it in items:
+        b = bigrams(it["text"])
+        score = len(q & b) + 5 * len(qnum & b)
+        if score:
+            scored.append((score, it))
     scored.sort(key=lambda x: -x[0])
     return [it for _, it in scored[:k]]
 
@@ -182,7 +191,7 @@ def main():
                 f"裸模候选: "
                 f"{' ;; '.join(c['text'][:260] for c in top(q, bare_items)) or '无'}\n"
                 f"脚本候选: "
-                f"{' ;; '.join(c['text'][:260] for c in top(q, script_items)) or '无'}")
+                f"{' ;; '.join(c['text'][:260] for c in top(q, script_items, k=5)) or '无'}")
         # batch with prompt-size guard (<28k chars)
         batches, cur = [], []
         for b in blocks:
