@@ -561,9 +561,19 @@ def truth_report(data, reg, flow, rows=()):
     for record in records:
         row = by_id.get(record["id"])
         if row is not None and record["final_label"] == "NO_DEFECT":
-            require(not row["bare"] and not row["enhanced"],
-                    "NO_DEFECT样本不得记命中: " + record["id"])
-    same = truth["judge_model"] in truth["annotator_models"]
+            # round24 E02: clean rows in the paired set dilute H_N
+            # denominator (1.0 -> 0.01 with 99 clean rows). Clean
+            # samples belong to the guardrail FPR ledger only.
+            require(False, "NO_DEFECT样本不得进入配对缺陷集: "
+                    + record["id"])
+    def _canon_model(m):
+        m = str(m).strip().lower()
+        for suf in ("-alias", "-latest", "-default"):
+            if m.endswith(suf):
+                m = m[:-len(suf)]
+        return m
+    same = _canon_model(truth["judge_model"]) in \
+        {_canon_model(m) for m in truth["annotator_models"]}
     independent = truth["independent"] and not same
     return {"independent": independent, "same_model": same,
             "status": "pass" if independent else "insufficient_evidence",
@@ -613,9 +623,16 @@ def burden_records(data, rows, cap):
         result[item["id"]] = {}
         for arm in ("bare", "enhanced"):
             parts = item.get(arm)
-            require(isinstance(parts, dict) and set(parts) == {"G", "V"}
-                    and all(number(x) and x >= 0 for x in parts.values()),
+            require(isinstance(parts, dict)
+                    and {"G", "V"} <= set(parts) <= {"G", "V", "unit"}
+                    and all(number(parts[k]) and parts[k] >= 0
+                            for k in ("G", "V")),
                     "G/V 必须为同单位的非负有限数")
+            # round24 E03: declared unit, when present, is machine-
+            # checked; undeclared units remain self-attested.
+            if "unit" in parts:
+                require(isinstance(parts["unit"], str)
+                        and parts["unit"], "burden unit须为非空字符串")
             cost = parts["G"] + parts["V"]
             require(cost <= cap, "实际 B 超出预注册 cost_cap")
             result[item["id"]][arm] = dict(parts, B=cost)
@@ -724,7 +741,7 @@ def judge_claim(rule, evidence, adjusted_p, family_alpha):
             "adjusted_p": adjusted_p, **evidence}
 
 
-def run_gate(document):
+def run_gate(document, anchor_sha256=None, require_anchor=False):
     """P0-1..P0-7：固定完整家族评测；改动或同模型禁止正式通过。"""
     require(isinstance(document, dict), "输入必须为对象")
     reg = validate_preregistration(document.get("preregistration"))
@@ -820,11 +837,27 @@ def run_gate(document):
                        if g["kind"].startswith("safety_") and g["status"] == "fail"]
     if harmful_breaches or alert_breaches:
         status = "fail"
+    # round24 E01: snapshot/registration in one input is
+    # self-attested; only an externally supplied anchor hash
+    # (independent registry/timestamp) upgrades attestation.
+    attestation = "self_attested"
+    if anchor_sha256:
+        if anchor_sha256 == digest(reg):
+            attestation = "external_anchor"
+        else:
+            downgrade.append("anchor_mismatch")
+            if status == "pass":
+                status = "insufficient_evidence"
+    elif require_anchor:
+        downgrade.append("external_anchor_required")
+        if status == "pass":
+            status = "insufficient_evidence"
     claim_type = reg["claim_population"]["type"]
     report = {"status": status, "claim_type": claim_type,
               "allowed_wording": WORDING[claim_type] if status == "pass" else None,
               "purpose": "tuning" if burned else "formal",
-              "registration_sha256": digest(reg), "snapshot": actual,
+              "registration_sha256": digest(reg),
+              "attestation": attestation, "snapshot": actual,
               "snapshot_component_mismatches": changed,
               "downgrade_reasons": downgrade, "design_issues": design_issues,
               "family_alpha": alpha, "simultaneous_bound_alpha": bound_alpha,
@@ -862,8 +895,19 @@ def main(argv=None):
     """P0-1..P0-7：所有错误输出机器可读状态，登记错误退出2。"""
     args = sys.argv[1:] if argv is None else list(argv)
     try:
-        require(len(args) == 1, "usage: eval_gate.py INPUT.json")
-        report, code = run_gate(load_json(args[0]))
+        anchor = None
+        require_anchor = "--require-anchor" in args
+        args = [a for a in args if a != "--require-anchor"]
+        if "--anchor-sha256" in args:
+            i = args.index("--anchor-sha256")
+            anchor = args[i + 1]
+            args = args[:i] + args[i + 2:]
+        require(len(args) == 1,
+                "usage: eval_gate.py INPUT.json [--anchor-sha256 HEX] "
+                "[--require-anchor]")
+        report, code = run_gate(load_json(args[0]),
+                                anchor_sha256=anchor,
+                                require_anchor=require_anchor)
     except (ValueError, TypeError, KeyError, OSError, ArithmeticError) as exc:
         report, code = {"status": "error", "error": str(exc)}, 2
     try:

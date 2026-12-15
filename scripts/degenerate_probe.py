@@ -161,10 +161,33 @@ def shape_probe(text, completion_tokens=None, token_cap=None,
                      "> 阈值%.0f%% (形态异常, 非内容判定)"
                      % (rep["repetition_ratio"] * 100, rep["segments"],
                         rep["unique_segments"], repeat_threshold * 100))
+    burn = truncation_probe(text)
+    if burn["trigger"]:
+        kind = kind or burn["kind"]
+        flags.extend(burn["flags"])
     return {"category": "shape_anomaly", "abort": bool(flags),
             "kind": kind, "flags": flags,
             "completion_tokens": completion_tokens,
             "token_cap": token_cap, **rep}
+
+
+def truncation_probe(text):
+    """F 退化截断探针 (round24 borrow W02 F200, 只探不截):
+    trigger = count("Answer")>=5 or len>16000 chars. F200 offline
+    gate: false-truncate 0/1437 normal, >20k burn 33/33 caught;
+    explicitly NOT repeated-long-line>=6 (270/1437 false). Our pool
+    path is non-streaming and max_tokens may be ignored upstream,
+    so post-hoc truncation saves 0 tokens -- this only flags the
+    output as degenerate-burn for census/retry accounting, never
+    silently truncates a delivered answer."""
+    text = text or ""
+    n = text.count("Answer")
+    trig = n >= 5 or len(text) > 16000
+    return {"trigger": trig, "answer_count": n, "chars": len(text),
+            "kind": "degenerate_burn" if trig else None,
+            "flags": (["F 退化大烧探针: Answer×%d chars=%d "
+                       "(只报不截, 非流式事后截断省0 token)"
+                       % (n, len(text))] if trig else [])}
 
 
 def batch_census(raw_findings, expected_ids):

@@ -32,6 +32,25 @@ _NUMERIC_EVIDENCE = re.compile(
     r'\d{4}[-/年]\d{1,2}[-/月]\d{1,2}日?)\s*$')
 
 
+def normalised_evidence_key(evidence):
+    """round24 borrow W02 F202/F203 normalised JSON key, dedup-only:
+    NFKC + whitespace/punct strip + numeric canonicalisation so
+    1,000元 / 1000.00元 / １０００元 dedup as one. F203 gate failed
+    for changing the vote winner (误伤1), so this key NEVER changes
+    verdicts -- dedup/counting only."""
+    import unicodedata
+    from decimal import Decimal, InvalidOperation
+    s = unicodedata.normalize("NFKC", evidence or "")
+    s = re.sub(r"[\s,，、;；:：]", "", s)
+    def _num(m):
+        try:
+            d = Decimal(m.group(0))
+        except InvalidOperation:
+            return m.group(0)
+        return format(d.normalize(), "f")
+    return re.sub(r"\d+(?:\.\d+)?", _num, s)
+
+
 def evidence_type(evidence):
     """F180 analogue: pure numeric/date evidence vs entity text."""
     ev = (evidence or "").strip()
@@ -68,7 +87,7 @@ def main() -> int:
                 flags.append(f"非法判定条目 {path}: id={fd.get('id')!r} "
                              f"verdict={fd.get('verdict')!r} 已剔除不投票")
                 continue
-            key = (fd.get("id"), re.sub(r"\s+", "", fd.get("evidence") or ""))
+            key = (fd.get("id"), normalised_evidence_key(fd.get("evidence")))
             if key in seen:
                 flags.append(f"重复条目 {path} {fd.get('id')} 已去重")
                 continue
