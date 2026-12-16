@@ -25,7 +25,7 @@ def paragraphs(text: str) -> list[tuple[str, str]]:
     out, loc, buf, buf_loc = [], "?", [], "?"
     def flush():
         s = "".join(buf)
-        if len(s) >= 20:
+        if len(s) >= 20 or (len(s) >= 8 and re.search(r'不得|禁止|无效|否决|废标|转包|分包|资格', s)):  # r32D 短红线段不丢
             out.append((buf_loc, s))
         buf.clear()
     for line in text.splitlines():

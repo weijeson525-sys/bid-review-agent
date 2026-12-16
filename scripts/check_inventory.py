@@ -61,7 +61,9 @@ def units_of(text):
                 if seg.strip(): buf.append(seg.strip())
                 continue
             if label is None: label = _lab
-            elif _lab != label: num += 1000000
+            elif _lab != label:
+                num += 1000000
+                while num in units or num == cur: num += 1  # r32D 坐标碰撞不静默合并
             flush(); cur, buf = num, [seg.strip()]
     flush()
     return label or "p.", units

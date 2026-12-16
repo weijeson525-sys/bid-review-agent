@@ -133,13 +133,15 @@ def overlap_report(new_samples, prior_samples,
     prior_by_key = {}
     prior_shingles = []
     for p in prior_samples:
+        if not isinstance(p, dict):
+            raise ValueError("样本须为JSON对象")  # r32D
         for kind, val in _key_items(sample_keys(p)):
             prior_by_key.setdefault((kind, val), []).append(p.get("id"))
-        text = p.get("quote") or p.get("text")
-        prior_shingles.append((p.get("id"),
-                               _shingles(text) if text else set()))
+        prior_shingles.append((p.get("id"), [_shingles(str(p.get(k))) for k in ("quote", "text") if p.get(k)]))  # r32D 双字段分别比
     exact, near, unkeyed = [], [], []
     for s in new_samples:
+        if not isinstance(s, dict):
+            raise ValueError("样本须为JSON对象")
         keys = sample_keys(s)
         if not ({"sha", "quote_hash"} & set(keys)):
             unkeyed.append(s.get("id"))
@@ -153,13 +155,10 @@ def overlap_report(new_samples, prior_samples,
         for pid, vias in sorted(hit_via.items(), key=lambda x: str(x[0])):
             exact.append({"new_id": s.get("id"), "prior_id": pid,
                           "via": sorted(set(vias))})
-        text = s.get("quote") or s.get("text")
-        if text:  # near independent of exact (s06-2)
-            sh = _shingles(text)
-            for pid, psh in prior_shingles:
-                if not sh or not psh:
-                    continue
-                j = len(sh & psh) / len(sh | psh)
+        _shs = [_shingles(str(s.get(k))) for k in ("quote", "text") if s.get(k)]
+        if _shs:
+            for pid, pshs in prior_shingles:
+                j = max((len(sh & psh) / len(sh | psh) for sh in _shs for psh in pshs if sh and psh), default=0)
                 if j >= near_threshold:
                     near.append({"new_id": s.get("id"), "prior_id": pid,
                                  "jaccard": round(j, 4)})
@@ -273,7 +272,7 @@ def dual_ledger(entries):
         "merged_rate": None,
         "merged_note": "调优(样本内)与复验(新鲜)两账永不合并报率",
         "violations": violations, "near_suspects": suspects,
-        "ok": not violations,
+        "ok": not violations and not suspects,  # r32D 近重复未决不得PASS
     }
 
 
@@ -288,7 +287,7 @@ def wilson(k, n, z=1.96):
 
 
 def difficulty_score(mine):
-    feats = mine.get("features") or []
+    feats = mine.get("features") if mine.get("features") is not None else []
     if not isinstance(feats, list) or \
             not all(isinstance(f, str) for f in feats):
         raise ValueError("features 须为字符串数组")
@@ -390,6 +389,8 @@ def validate_batches(batches):
     errors, warnings, rows = [], [], []
     seen_ids, cum_total, cum_valid = set(), 0, 0
     for b in batches:
+        if not isinstance(b, dict):
+            errors.append({"batch_id": None, "kind": "bad_batch_type"}); continue
         bid = b.get("batch_id")
         if not bid or bid in seen_ids:
             errors.append({"batch_id": bid, "kind": "dup_or_missing_id"})
@@ -416,6 +417,10 @@ def validate_batches(batches):
                            "detail": f"valid{valid}+invalid{invalid}"
                                      f"!=total{total}"})
         excl = b.get("excluded")
+        if excl is not None and not isinstance(excl, (dict, int)) or \
+                (type(excl) is int and excl < 0):  # r32D 整数excluded校验
+            errors.append({"batch_id": bid, "kind": "bad_counts",
+                           "detail": f"excluded={excl!r}"})
         if isinstance(excl, dict) and not all(
                 type(v) is int and v >= 0 for v in excl.values()):
             errors.append({"batch_id": bid, "kind": "bad_counts",
@@ -426,6 +431,9 @@ def validate_batches(batches):
                              "detail": f"排除原因合计{sum(excl.values())}"
                                        f"!=无效数{invalid}, 须交代差额"})
         strata = b.get("strata")
+        if strata is not None and not isinstance(strata, dict):
+            errors.append({"batch_id": bid, "kind": "bad_strata_type"})
+            strata = None
         if isinstance(strata, dict) and not all(
                 type(v) is int and v >= 0 for v in strata.values()):
             errors.append({"batch_id": bid, "kind": "bad_counts",
@@ -437,7 +445,8 @@ def validate_batches(batches):
                                      f"!=总量{total}"})
         rate = valid / total
         claimed = b.get("claimed_validity_rate")
-        if claimed is not None and abs(claimed - rate) > 0.005:
+        if claimed is not None and (type(claimed) not in (int, float)
+                or not math.isfinite(claimed) or abs(claimed - rate) > 0.005):  # r32D NaN
             errors.append({"batch_id": bid, "kind": "rate_mismatch",
                            "detail": f"声称有效率{claimed:.3f} vs "
                                      f"复算{rate:.3f}, 有效率不许手写"})
@@ -449,6 +458,12 @@ def validate_batches(batches):
                            "kind": "cumulative_mismatch",
                            "detail": f"声称累计{claimed_cum} vs "
                                      f"逐批合计{cum_total}"})
+        for _rk in ("new_only_rate", "cumulative_rate"):  # r32D 率须有限[0,1]
+            _rv = b.get(_rk)
+            if _rv is not None and (type(_rv) not in (int, float)
+                    or not math.isfinite(_rv) or not 0 <= _rv <= 1):
+                errors.append({"batch_id": bid, "kind": "bad_rate",
+                               "detail": f"{_rk}={_rv!r}"})
         if b.get("cumulative_rate") is not None \
                 and b.get("new_only_rate") is None:
             warnings.append({"batch_id": bid,

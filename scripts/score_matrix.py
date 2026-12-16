@@ -48,7 +48,7 @@ MARKER = re.compile(r"\[\[(p\.\d+|¶\d+|L\d+)\]\]")
 # total), 商务部分总分20分 (subtotal, handled as category), and
 # 考核满分100分 (performance appraisal) are not total anchors.
 ANCHOR = re.compile(r"(?:总分|满分|分值组成|分值构成)(?:为|是)?\s*[:：]?\s*"
-                    r"(\d+(?:\.\d+)?)\s*分|共\s*(100)\s*分|"
+                    r"(\d+(?:\.\d+)?)\s*分|共\s*(\d+(?:\.\d+)?)\s*分|"
                     r"累计最高得分\s*(100)\s*分|"
                     r"(?:合计|总计|共计)\s*[:：]?\s*(100)\s*分|"
                     r"评分细则\s*[（(]\s*(100)\s*分\s*[）)]")
@@ -74,13 +74,13 @@ SUBCRIT = re.compile(r"得\s*\d|最多|最高得|扣\s*\d|基准|每[提供项�
                      r"\d+\s*[-~至]\s*\d+\s*分|不得分|满分\s*\d")
 NAME_BAD = re.compile(r"^\d+$|序号|内容|分数|备注|评标|评审因素|得分|"
                       r"分值|标准|评分项")
-GARBLED = re.compile(r"[。；;]|\d|等$|分）|（|）")
+GARBLED = re.compile(r"[。；;]|等$|分）|（|）")  # r32D: ISO9001等合法编号数字不算乱码
 
 
 def clean_name(s):
     s = MARKER.sub("", s)
     s = re.sub(r"\s+", "", s).strip("、，,；;：:|｜·-—")
-    s = re.sub(r"^(\d+(\.\d+)*[.、]?|（\d+）|\(\d+\)|[一二三四五六]、)", "", s)
+    s = re.sub(r"^(\d+(\.\d+)*[.、]?|（\d+）|\(\d+\)|[一二三四五六七八九十]、)", "", s)
     s = re.sub(r"^\d+", "", s)
     return s
 
@@ -426,7 +426,8 @@ def _parse_scorecol(lines, pages):
                 and not re.search(r'[。；;]', l):
             end = min(len(lines), i + 460)
             for j in range(i + 5, end):
-                if _SCOL_END.search(lines[j]):
+                if _SCOL_END.search(lines[j]) and len(lines[j].strip()) <= 40 \
+                        and not re.search(r'提供|按照|进行评价|应当|须', lines[j]):  # r32D 正文提及不截断
                     end = j + 1 if '合计' in lines[j] else j
                     break
             regions.append((i, end))
@@ -685,7 +686,8 @@ def _parse_midcol(lines, pages):
         if _MID_HEADER.search(l) and len(l.strip()) < 80:
             end = min(len(lines), i + 560)
             for j in range(i + 8, end):
-                if _MID_END.search(lines[j]):
+                if _MID_END.search(lines[j]) and len(lines[j].strip()) <= 40 \
+                        and not re.search(r'提供|按照|进行评价|应当|须', lines[j]):
                     end = j
                     break
             regions.append((i, end))
@@ -1034,7 +1036,9 @@ def extract(text):
             continue
         for am in ANCHOR.finditer(s):
             if re.search(r'部分[^。；]{0,14}总分|标总分|总分值|考核|绩效|'
-                         r'得分满分|报价[^。；]{0,6}满分', s):
+                         r'得分满分|报价[^。；]{0,6}满分|'
+                         r'(?:总分|满分)\s*[:：]?\s*\d+(?:\.\d+)?\s*分\s*'
+                         r'(?:以下|以内|不超过|封顶)', s):  # r32D 阈值非总分
                 continue
             # round16: 考核评分总分100 (performance appraisal, not
             # tender scoring) -- context in the previous two lines.
@@ -1042,7 +1046,7 @@ def extract(text):
             if re.search(r'考核|绩效|满意度|扣分制', ctx) and \
                     '评分标准' not in ctx and '评标' not in ctx:
                 continue
-            val = float(am.group(1)) if am.group(1) else 100.0
+            val = float(am.group(1) or am.group(2)) if (am.group(1) or am.group(2)) else 100.0
             if 10 <= val <= 1000:
                 anchors.append((pages[i], s[:60], val))
         for am in ANCHOR_CN.finditer(s):  # round23 S07
@@ -1690,8 +1694,8 @@ def gate(anchors, cats, items):
         fails.append(f"行名待核/乱码{len(garbled)}条：{garbled[:4]}")
     def _ident(name):
         # round23 S12: NFKC+零宽剥离作身份; 零宽本身另报异常
-        return unicodedata.normalize(
-            "NFKC", re.sub(r"[\u200b-\u200f\ufeff]", "", name))
+        return re.sub(r"\s+", "", unicodedata.normalize(
+            "NFKC", re.sub(r"[\u200b-\u200f\ufeff]", "", name)))  # r32D 全角空格绕重复
     if any(re.search(r"[\u200b-\u200f\ufeff]", i["name"]) for i in cats + items):
         fails.append("行名含零宽字符，须人工核")
     by_name = {}
@@ -1737,6 +1741,8 @@ def main():
     if PARSE_ERRORS:
         print("⚠️ 解析车道失败（非无匹配）: %s" % PARSE_ERRORS)
     final, reason = gate(anchors, cats, items)
+    if PARSE_ERRORS:  # r32D 解析失败不得定稿
+        final, reason = False, (reason + '；' if reason else '') + f'解析车道失败{PARSE_ERRORS}'
     if final:
         print("定稿门: 锚点+双合计+行名全过 -> 定稿候选（行名仍须人工抽查）")
     else:

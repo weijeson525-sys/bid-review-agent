@@ -215,8 +215,8 @@ def page_texts(text):
 
 def demand_kind(t):
     """(any_demand, expect_round, expect_square) from page text."""
-    expect_round = bool(re.search(r"公章|专用章|投标人[（(]?盖章|单位盖章", t))
-    expect_square = bool(re.search(r"法人章|代表人章|法定代表人[（(]?盖章", t))
+    expect_round = bool(re.search(r"公章|专用章|投标人[（(]?盖章|单位盖章|投标单位盖章|单位签章", t))
+    expect_square = bool(re.search(r"法人章|代表人章|法定代表人[（(]?(?:盖章|签章|签字)|法人代表[（(]?(?:盖章|签章)", t))
     any_d = expect_round or expect_square or bool(
         re.search(r"盖章|签字|签章", t))
     return any_d, expect_round, expect_square

@@ -25,7 +25,7 @@ def paragraphs(text: str) -> list[tuple[str, str]]:
         # Short quote/number lines （报价100万） are exactly what version
         # diff must not drop (audit recall group).
         if len(s) >= 4 or (len(s) >= 2 and re.search(
-                r"\d|报价|总价|章|节", s)):
+                r"\d|报价|总价|章|节|不得|无效|否决|取消|禁止|废标", s)):  # r32D 短红线
             out.append((loc, s))
     return out
 
@@ -49,21 +49,21 @@ def main() -> int:
                 n = new[j1 + k] if j1 + k < j2 else None
                 if o and n:
                     changed += 1
-                    print(f"改 @{o[0]}->{n[0]}\n  旧: {o[1][:80]}\n  新: {n[1][:80]}")
+                    print(f"改 @{o[0]}->{n[0]}\n  旧: {o[1]}\n  新: {n[1]}")
                 elif o:
                     removed += 1
-                    print(f"删 @{o[0]}: {o[1][:80]}")
+                    print(f"删 @{o[0]}: {o[1]}")
                 elif n:
                     added += 1
-                    print(f"增 @{n[0]}: {n[1][:80]}")
+                    print(f"增 @{n[0]}: {n[1]}")
         elif tag == "delete":
             for loc, t in old[i1:i2]:
                 removed += 1
-                print(f"删 @{loc}: {t[:80]}")
+                print(f"删 @{loc}: {t}")
         elif tag == "insert":
             for loc, t in new[j1:j2]:
                 added += 1
-                print(f"增 @{loc}: {t[:80]}")
+                print(f"增 @{loc}: {t}")
     print(f"新增 {added} / 删除 {removed} / 修改 {changed} 段")
     return 0
 

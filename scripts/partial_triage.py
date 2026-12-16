@@ -15,7 +15,7 @@ GAP_AXES = {
     "numeric": r"\d|%|％|数量|数值|参数|比例|金额|单价|合计",
     "date": r"日期|期限|有效期|届满|截止|\d+\s*(天|日|年|月)|工期|时限|年月|年月日",
     "material": r"材料|证书|证明|附件|报告|复印件|原件|清单|名单",
-    "redline": r"废标|无效|资格|★|▲|保证金|签章|盖章|密封|联合体|分包|控股|失信",
+    "redline": r"废标|无效|资格|★|▲|保证金|签章|盖章|密封|联合体|分包|控股|失信|否决投标|否决响应|实质性要求|实质性不响应|重大偏差|响应性审查",
     "process": r"程序|流程|记录|确认|协调|管理|安排|衔接|界面|流转|登记|共同|责任主体|具体措施|处理要求|考虑",
 }
 
@@ -439,7 +439,7 @@ def _bigrams(text):
 def _jaccard(a, b):
     left, right = _bigrams(a), _bigrams(b)
     if not left and not right:
-        return 1.0
+        return 0.0  # r32D 空理由不得判同事项
     union = left | right
     return len(left & right) / len(union) if union else 1.0
 

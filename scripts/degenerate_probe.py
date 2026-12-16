@@ -56,8 +56,11 @@ def probe_text(text):
         dup = 1 - len(set(lines)) / len(lines)
         if dup > 0.3:
             flags.append(f"B 重复行占比{dup:.0%}, 疑似复读退化")
-    _claims = [int(x) for x in re.findall(
-        r"(?:问题总数|共发现问题|问题合计)\s*[:：]?\s*(\d+)\s*(?:条|项|个)", body)]
+    _cn = dict(zip('一二两三四五六七八九', range(1, 10)))
+    def _num(x):
+        return int(x) if x.isdigit() else (10 + _cn.get(x[1:], 0) if x.startswith('十') else _cn.get(x, 0))
+    _claims = [_num(x) for x in re.findall(
+        r"(?:问题总数|共发现问题|问题合计)\s*[:：]?\s*(\d+|[一二两三四五六七八九十]+)\s*(?:条|项|个)", body)]
     m = re.search(r"(?:问题总数|共发现问题|问题合计)\s*[:：]?\s*(\d+)\s*(?:条|项|个)", body)
     items = len(re.findall(r"(?m)^\s*(?:\d+[.、)]|[-*]\s|问题\s*\d+)", body))
     for _claim in _claims:
@@ -84,7 +87,7 @@ def probe_text(text):
 # punctuation-only lines repeat legitimately in a findings array and
 # must not trip the abort. A segment counts when, after stripping
 # JSON structural characters and clause ids, >=12 chars remain.
-_SEG_SPLIT = re.compile(r"[\n。；;]")
+_SEG_SPLIT = re.compile(r"[\n。；;]|\},\s*\{")  # r32D 紧凑JSON对象边界
 _JSON_STRUCT = re.compile(r'[{}\[\]",:]|"(?:id|verdict|evidence|reason)"'
                           r'|\b(?:G|T|C)\d+\b')
 
@@ -205,7 +208,7 @@ def batch_census(raw_findings, expected_ids):
     Extra/dup items are excluded from accepted but always recorded
     in the census -- never silently swallowed.
     """
-    expected = list(expected_ids)
+    expected = list(dict.fromkeys(expected_ids))  # r32D 重复期望ID不重复accepted
     want = set(expected)
     flat, nested = [], 0
     for f in raw_findings or []:

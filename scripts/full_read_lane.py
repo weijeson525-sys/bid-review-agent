@@ -75,12 +75,15 @@ def parse_findings(txt):
     try:
         raw = json.loads(txt)
     except json.JSONDecodeError:
-        m = re.search(r"\[.*\]", txt, re.S)
-        if not m:
-            return []
-        try:
-            raw = json.loads(m.group(0))
-        except json.JSONDecodeError:
+        raw = None  # r32D 逐个[试解析, 说明文字方括号不吞数组
+        for m in re.finditer(r"\[", txt):
+            try:
+                cand = json.loads(txt[m.start():txt.rindex("]") + 1])
+            except (json.JSONDecodeError, ValueError):
+                continue
+            if isinstance(cand, list):
+                raw = cand; break
+        if raw is None:
             return []
     if not isinstance(raw, list):
         return []

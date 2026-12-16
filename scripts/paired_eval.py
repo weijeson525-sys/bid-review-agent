@@ -125,6 +125,9 @@ def main() -> int:
                 rows.append((m["id"], m["bare"], m["enhanced"],
                              m.get("file") or m.get("cluster")))
         else:
+            for _k in ("all", "bare", "enhanced"):
+                if _k in d and not isinstance(d[_k], list):
+                    raise ValueError(f"{_k} 须为ID数组")  # r32D 字符串拆字
             all_ids = list(d.get("all", []))
             _validate_ids(all_ids, "all")
             _validate_ids(list(d.get("bare", [])), "bare")
@@ -223,8 +226,6 @@ def main() -> int:
             groups = {}
             for m in d["mines"]:
                 groups.setdefault(m.get(dim) or "未知型", []).append(m)
-            if set(groups) == {"未知型"} and dim == "subtype":
-                continue
             for g in sorted(groups, key=str):
                 gm = groups[g]
                 gb = sum(m["bare"] for m in gm)

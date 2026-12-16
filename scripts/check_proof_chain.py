@@ -32,8 +32,7 @@ from _guard import read_input
 
 PERF_RINGS = [
     ("中标通知书", re.compile(r"中标通知书|成交通知书")),
-    # 合同编号/合同号/合同名称只是字段标签，不是合同正文证据
-    ("合同", re.compile(r"(?<!按)合同(?!金额|价|签订|专用|约定|条款|编号|号|名称)")),
+    ("合同", re.compile(r"(?<!按)合同(?!金额|价|签订|专用|约定|条款)")),
     ("竣工验收", re.compile(r"竣工验收(报告|证明|备案|单)|验收报告|验收证明|验收备案|竣工备案")),
 ]
 PERSON_ROLES = ["项目负责人", "技术负责人", "设计负责人", "施工负责人",
@@ -252,8 +251,11 @@ def main():
     text = read_input(a.bid)
     deadline = None
     if a.deadline:
-        y, m, d = (int(x) for x in a.deadline.split("-"))
-        deadline = date(y, m, d)
+        try:
+            y, m, d = (int(x) for x in a.deadline.split("-"))
+            deadline = date(y, m, d)
+        except (ValueError, TypeError):
+            ap.error(f"--deadline 须为合法 YYYY-MM-DD: {a.deadline}")
     perf = check_perf(text)
     persons = check_persons(text, deadline, a.require_social)
     qual = check_qual(text, deadline, a.bidder)

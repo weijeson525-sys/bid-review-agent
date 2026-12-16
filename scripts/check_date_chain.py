@@ -43,7 +43,7 @@ from datetime import date, timedelta
 
 from _guard import read_input
 
-DATE = r"(20\d{2})\s*[年\-/.]\s*(\d{1,2})\s*[月\-/.]\s*(\d{1,2})\s*日?"
+DATE = r"(20\d{2})\s*[年\-/.]\s*(\d{1,2})\s*[月\-/.]\s*(\d{1,2})\s*[日号]?"  # r32D 号
 PERIOD_LABELS = ["质量保证期", "质保期", "保修期", "缺陷责任期", "有效期"]
 START_LABELS = ["起算", "竣工", "验收", "签订", "生效", "交付", "开工"]
 
@@ -133,6 +133,11 @@ def main() -> int:
     ap.add_argument("--deadline")
     ap.add_argument("--effective")
     a = ap.parse_args()
+    for _v in (a.deadline, a.effective):  # r32D 日期参数校验
+        if _v:
+            _p = _v.split("-")
+            if len(_p) != 3 or mk(*_p) is None:
+                ap.error(f"日期须为合法 YYYY-MM-DD: {_v}")
     text = unicodedata.normalize("NFKC", read_input(a.file))
     tender = unicodedata.normalize("NFKC", read_input(a.tender)) if a.tender else ""
     def _cn_date(s):

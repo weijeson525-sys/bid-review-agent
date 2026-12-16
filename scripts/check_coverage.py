@@ -165,7 +165,7 @@ EQUIV = [{"签字", "签章", "盖章", "电子签章", "签字盖章"},
          {"资格要求", "资格"},
          {"失信", "信用名单"}]
 _STOP = "投标人供应商采购人招标文件投标文件应当必须不得可以进行规定要求相关内容"
-PAGE_RE = re.compile(r"p\.(\d+)(?:\s*[-—~至]\s*p?\.?(\d+))?(?![\d一-鿿])")
+PAGE_RE = re.compile(r"p\.(\d+)(?:\s*[-—–~至]\s*p?\.?(\d+))?(?![\d一-鿿])")  # r32D en-dash
 
 
 def _equiv_words(kw):
@@ -237,7 +237,7 @@ def uncovered_hits(hits, report, cats=None, legacy=False):
     def range_cited(ln, page):
         if page is None:
             return False
-        for a, b in re.findall(r"p\.(\d+)\s*[-—~]\s*p?\.(\d+)", ln):
+        for a, b in re.findall(r"p\.(\d+)\s*[-—–~]\s*p?\.(\d+)", ln):
             if int(b) - int(a) + 1 <= 15 and int(a) <= page <= int(b):
                 return True
         return False
@@ -264,7 +264,7 @@ def uncovered_hits(hits, report, cats=None, legacy=False):
                 if cat == "判决动词":
                     hit = kw_hit and overlap >= 4
                 elif cat in P0A:
-                    hit = kw_hit or overlap >= 6
+                    hit = kw_hit and overlap >= 2  # r32D P0A不得仅凭正文重合清除
                 else:
                     hit = (kw_hit and (width <= 3 or overlap >= 1)) \
                         or overlap >= 5
@@ -369,7 +369,12 @@ def main() -> int:
         if not Path(p).is_file():
             print(f'文件不存在: {p}', file=sys.stderr)
             return 2
-    data = json.loads(Path(args[0]).read_text(encoding="utf-8"))
+    try:
+        data = json.loads(Path(args[0]).read_text(encoding="utf-8"))
+    except (ValueError, OSError) as exc:
+        print(f"check_coverage 输入错误: {exc}", file=sys.stderr); return 2
+    if not isinstance(data, dict) or not isinstance(data.get("hits"), list):
+        print("check_coverage 输入错误: 顶层须含 hits 数组", file=sys.stderr); return 2
     report = "\n".join(
         Path(p).read_text(encoding="utf-8", errors="replace")
         for p in args[1:]
