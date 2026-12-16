@@ -58,7 +58,9 @@ LEAN_SYSTEM_EXTRA = """
 - 技术参数拆对象/数值/单位/条件四元组, 任一对不上报偏离或待核, 同义表述不算满足.
 - tender_basis 优先逐字抄招标原文, 找不到填标书内部不一致或留空, 不许推断补写义务."""
 _ALARM_LINE = re.compile(
-    r"RISK|不一致|不符|少配|差额|超限|矛盾|FAIL|报警 [1-9]|待核|未找到.*待核")
+    r"RISK|不一致|不符|少配|差额|超限|矛盾|FAIL|报警 [1-9]|待核|未找到.*待核|"
+    r"早于截止|届满|未响应|范围合并不足|保证金未缴纳|签章缺失|金额不一致|"
+    r"^(ADDENDUM|ALIAS|TAX|SCOPE|DATE|CERT)\b")
 _OBLIGATION_LINE = re.compile(
     r"★|▲|必须|不得|不少于|不低于|不超过|保证金|有效期|废标|无效|资格|"
     r"签章|盖章|正本|副本|评分|分值|限价|质保|工期|证书|业绩|社保|"
@@ -72,6 +74,10 @@ def parse_script_alarms(lane, out):
         line = line.strip()
         if len(line) < 9:
             continue
+        if line.startswith("[SHADOW]"):
+            continue  # shadow行不计正式报警(round34 D路)
+        if line.startswith("LANE_ERROR"):
+            alarms.append(line); continue
         if re.search(r"^(count|consistency|date_chain|risks|证书补遗车道报警|"
                      r"关系车道报警)", line):
             # 汇总行: 关系/证书车道报警明细在其他行, 汇总本身不重复计
