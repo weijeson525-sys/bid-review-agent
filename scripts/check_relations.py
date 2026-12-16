@@ -1,5 +1,13 @@
 #!/usr/bin/env python3
-"""Candidate v2 (round24 C): relational-inference deterministic lane.
+"""Candidate v5 (round27 C shadow): round26 weak forms rebased onto current
+skill check_relations (v1.29.0, round25 fixes preserved: CN-numeral values,
+addendum chain final-wins + coexist alarm, multi-addendum merge, scope object
+filter, alias later-wins + negation guard, per-cert expiry, bidder name keeps
+华为/由). Weak increments only: item-prefix addendum forms, comma 原值/更正值
++ period values, bidder full-name direct form, frequency fallback excludes
+alias-definition/signing parties, full-name signing chain. Default-off shadow
+candidate; not landed in skill trunk.
+Candidate v2 (round24 C): relational-inference deterministic lane.
 Cross-volume relations a keyword scan cannot see:
  alias short->full legal person vs bidder / tax-excl quote x rate vs tax-incl cap /
  partitioned counts summed vs merged-scope requirement / addendum override vs bid old value /
@@ -39,6 +47,41 @@ def _norm_val(v):
     if m and int(m.group(1)) % 12 == 0 and int(m.group(1)) > 0:
         v = f"{int(m.group(1))//12}年"
     return v
+
+def _item_from_look(look):
+    """Extract addendum item name from text before a correction pair.
+    Round26 forms: 关于X的补遗更正 / 调整对象为X / 涉及事项为X /
+    此次调整事项为X / 本次补遗更正事项为X; capture stops at punctuation
+    or 原值 so the value phrase is never swallowed into the item."""
+    tail = re.split(r"[。；\n：:]", look)[-1].strip("，, ")
+    if re.fullmatch(r"[\u4e00-\u9fa5]{2,8}", tail) and not re.search(
+            r"原值|原为|事项|更正|调整|补遗|如下|明确", tail):
+        return tail
+    pats = [
+        r"关于\s*([\u4e00-\u9fa5]{2,10}?)(?:的补遗|的更正|的调整|补遗更正|更正|调整)",
+        r"(?:调整对象|涉及事项|更正事项|调整事项|变更事项|事项)\s*为\s*([\u4e00-\u9fa5]{2,10}?)(?=\s*(?:[，,：:。；]|原值|原为|$))",
+        r"(?:现将|将)([\u4e00-\u9fa5]{2,10}?)(?=[，,：:]|$)",
+        r"([\u4e00-\u9fa5]{2,10}?)(?:原值|原为|原定)(?:为)?\s*[“「]?[\w\u4e00-\u9fa5]{0,14}?\s*[，,]?\s*(?:本次|现)?\s*$",
+        r"(?:现就|就|关于|对)\s*([\u4e00-\u9fa5]{2,10}?)(?:作出|进行|发布|的|，|,|$)",
+    ]
+    for pat in pats:
+        ms = re.findall(pat, look)
+        if ms:
+            item = re.sub(r"^(?:本次|本册|现|将|该|对|就|关于|此次)+", "", ms[-1])
+            item = re.sub(r"(?:原值|原为|原定)$", "", item)
+            if "的" in item and len(item) > 6:
+                item = item.rsplit("的", 1)[-1]
+            if len(item) >= 2:
+                return item
+    m = re.search(r"([\u4e00-\u9fa5]{2,10}?)(?:原值|原为|原定|为|是)?\s*$", look.rstrip("，,：: "))
+    if m:
+        item = re.sub(r"^(?:本次|本册|现|将|该|原招标文件|招标正文|正文|采购文件|相关条款|条款)+", "", m.group(1))
+        # last clause segment only: drop leading sentence fragments
+        item = re.split(r"[。；]", item)[-1]
+        if len(item) >= 2:
+            return item[-10:]
+    return None
+
 
 def alarms(tender, bid):
     out = []
@@ -103,23 +146,28 @@ def alarms(tender, bid):
         for m in re.finditer(pat, add):
             old, new = _norm_val(m.group(1)), _norm_val(m.group(2))
             if old == new or not (_val_ok(old) and _val_ok(new)): continue
-            look = add[max(0, m.start()-60):m.start()]
-            item = None
-            ims = re.findall(r"(?:更正|调整|变更)?事项为\s*([\u4e00-\u9fa5]{2,10})", look)
-            im = None
-            if ims:
-                class _M:
-                    def group(self, i): return ims[-1]
-                im = _M()
-            im = im or re.search(r"([\u4e00-\u9fa5]{2,10}?)(?:原值|原为|原定)(?:为)?\s*[“「]?[\w\u4e00-\u9fa5]{0,14}?\s*[，,]?\s*(?:本次|现)?\s*$", look) or \
-                 re.search(r"(?:现就|就|关于|对)\s*([\u4e00-\u9fa5]{2,10}?)(?:作出|进行|发布|的|，|,|$)", look)
-            if im: item = im.group(1)
-            if not item:
-                im = re.search(r"([\u4e00-\u9fa5]{2,10}?)(?:原值|原为|原定|为|是)?\s*$", look.rstrip("，,：: "))
-                if im:
-                    item = re.sub(r"^(?:本次|本册|现|将|该|原招标文件|招标正文|正文|采购文件|相关条款|条款)+", "", im.group(1))
+            look = add[max(0, m.start()-80):m.start()]
+            item = _item_from_look(look)
             if item and len(item) >= 2:
                 corrections.append((item, old, new))
+    # round25 comma pass: 原值为(item)old，更正值为(item)new / 原值old，更正为new
+    for m in re.finditer(r"原值(?:为)?\s*[“「]?([^\s,，。；、：:「」“”]{1,16})[”」]?\s*[，,]\s*更正值?(?:为)?\s*[“「]?([^\s,，。；、：:「」“”]{1,16})", add):
+        raw_old, raw_new = m.group(1), m.group(2)
+        def _split_item_val(raw):
+            if raw.startswith("每"): return (None, raw)
+            mm = re.match(r"^([\u4e00-\u9fa5]{2,10}?)(每[^\s]{1,8}?\d+次)$", raw)
+            if mm: return (mm.group(1), mm.group(2))
+            mm = re.match(r"^([\u4e00-\u9fa5]{2,10}?)(\d.*|[高中低]级职称)$", raw)
+            return (mm.group(1), mm.group(2)) if mm else (None, raw)
+        item_o, old_v = _split_item_val(raw_old)
+        item_n, new_v = _split_item_val(raw_new)
+        old_v, new_v = _norm_val(old_v), _norm_val(new_v)
+        if old_v == new_v or not (_val_ok(old_v) and _val_ok(new_v)): continue
+        item = item_o or item_n
+        if not item:
+            item = _item_from_look(add[max(0, m.start()-80):m.start()])
+        if item and len(item) >= 2:
+            corrections.append((item, old_v, new_v))
     # noun pass: item更正为new in addendum, old value in main (generic item scan)
     for m in re.finditer(r"([\u4e00-\u9fa5]{2,10}?)(?:更正为|调整为|变更为)\s*[“「]?" + VAL, add):
         item, new = m.group(1), _norm_val(m.group(2))
@@ -142,6 +190,10 @@ def alarms(tender, bid):
         key = item[-6:] if len(item) > 6 else item
         bid_n = re.sub(r"([零一二两三四五六七八九十壹贰叁]+)(年|个月|月|天|日|小时|份|人|次|套)",
                        lambda m: str(_CN.get(m.group(1), m.group(1))) + m.group(2), bid)
+        # round27 rebase fix: _norm_val folds 12个月->1年, so bid side must
+        # fold too or old-value hit search misses (U12 regression).
+        bid_n = re.sub(r"(\d+)个月",
+                       lambda m: (f"{int(m.group(1))//12}年" if int(m.group(1)) % 12 == 0 and int(m.group(1)) > 0 else m.group(0)), bid_n)
         def _hit(val):
             return re.search(re.escape(key) + r"[^。；\n]{0,25}" + re.escape(val), bid_n) or \
                    re.search(re.escape(val) + r"[^。；\n]{0,12}" + re.escape(key), bid_n)
@@ -155,9 +207,12 @@ def alarms(tender, bid):
 
     # --- alias legal person ---
     bidder = None
-    for pat in [r"投标人全称\s*(?:登记为|记为|载明为|为|：|:)\s*" + COMPANY,
+    for pat in [r"投标人全称\s*(?:登记为|记为|载明为|为|是|即|：|:)?\s*[「“]?" + COMPANY,
+                r"投标人名称\s*(?:登记为|记为|载明为|为|是|即|：|:)?\s*[「“]?" + COMPANY,
                 r"投标人\s*(?:为|：|:)\s*" + COMPANY,
-                r"(?:文件|响应|投标文件)由\s*" + COMPANY + r"(?:提交|出具)",
+                r"(?:文件|响应|投标文件)由\s*" + COMPANY + r"(?:提交|出具|递交)",
+                r"由\s*" + COMPANY + r"(?:递交|提交)(?:投标)?文件",
+                COMPANY + r"(?:递交|提交)投标文件",
                 COMPANY + r"(?:提交|出具)(?:本|该)?(?:商务|投标)?文件",
                 COMPANY + r"(?:提交|出具)"]:
         m = re.search(pat, bid)
@@ -165,7 +220,12 @@ def alarms(tender, bid):
             bidder = re.sub(r"^(?:为|由)", "", m.group(1))  # round25: keep 华为/由 inside name
             break
     if not bidder:
-        cnt = collections.Counter(re.findall(COMPANY, bid))
+        # round26 weak form: alias-definition / signing party must not win
+        # the frequency fallback (round25 fullsign trap root cause).
+        excluded = set(re.findall(COMPANY + r"[（(]以下简称", bid))
+        excluded |= set(re.findall(r"(?:业绩|合同)[^。；\n]{0,40}?由\s*[「“]?" + COMPANY + r"[」”]?\s*(?:签署|签订)", bid))
+        excluded |= set(re.findall(r"签署(?:主体|方)\s*(?:为|：|:)\s*[「“]?" + COMPANY, bid))
+        cnt = collections.Counter(c for c in re.findall(COMPANY, bid) if c not in excluded)
         if cnt:
             top, n = cnt.most_common(1)[0]
             if n >= 2 and (len(cnt) == 1 or n > cnt.most_common(2)[1][1]):
@@ -195,6 +255,20 @@ def alarms(tender, bid):
                re.search(re.escape(short) + r"[^。；\n]{0,20}(?:签署|签订)", rest) or \
                re.search(r"签署主体[^。；\n]{0,12}" + re.escape(short), rest)):
                 out.append(f"ALIAS 简称法人不符: 业绩合同方简称「{short}」={full} ≠ 投标人{bidder}")
+
+    # round26 weak form: full-name signing chain (业绩合同由另一法人全称签署)
+    if bidder and not any(a.startswith("ALIAS") for a in out):
+        for pat in [r"(?:业绩|合同)[^。；\n]{0,40}?由\s*[「“]?" + COMPANY + r"[」”]?\s*(?:签署|签订)",
+                    r"签署主体\s*(?:为|：|:)\s*[「“]?" + COMPANY,
+                    r"(?:合同)?签署方\s*(?:为|：|:)\s*[「“]?" + COMPANY]:
+            m = re.search(pat, bid)
+            if m:
+                full = re.sub(r"^(?:为|由)", "", m.group(1))
+                _neg = re.search(r"(?:未由|并非|不是)" + re.escape(full) + r"(?:签署|签订)", bid) or \
+                       re.search(r"(?:甲方|客户|业主)(?:为|是)" + re.escape(full), bid)
+                if full != bidder and not _neg:
+                    out.append(f"ALIAS 业绩签署法人不符: 业绩合同签署方{full} ≠ 投标人{bidder}")
+                break
 
     # --- date chain cert ---
     dl = None

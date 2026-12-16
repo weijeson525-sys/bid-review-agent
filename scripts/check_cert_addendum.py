@@ -19,6 +19,16 @@ _CN = {"零":0,"一":1,"二":2,"两":2,"三":3,"四":4,"五":5,"六":6,"七":7,"
        "壹":1,"贰":2,"叁":3,"肆":4,"伍":5,"陆":6,"柒":7,"捌":8,"玖":9,"拾":10,"半":0.5}
 def cn_num(s):
     if s.isdigit(): return int(s)
+    if re.search(r"[百佰千仟万萬]", s):  # round27: 一百二十/壹佰贰拾
+        total, cur = 0, 0
+        for ch in s:
+            if ch in _CN and _CN[ch] < 10: cur = _CN[ch]
+            elif ch in "十拾": total += (cur or 1) * 10; cur = 0
+            elif ch in "百佰": total += (cur or 1) * 100; cur = 0
+            elif ch in "千仟": total += (cur or 1) * 1000; cur = 0
+            elif ch in "万萬": total = (total + cur) * 10000; cur = 0
+            else: return None
+        return total + cur
     if s in _CN: return _CN[s]
     if s.startswith("十") and len(s) == 2: return 10 + _CN.get(s[1], 0)
     if s.endswith("十") and len(s) == 2: return _CN.get(s[0], 0) * 10
@@ -26,7 +36,7 @@ def cn_num(s):
     if len(s) == 2 and s[1] == "拾": return _CN.get(s[0],0)*10
     if len(s) == 2 and s[0] == "拾": return 10 + _CN.get(s[1],0)
     return None
-NUM = r"(\d+|[零一二两三四五六七八九十壹贰叁肆伍陆柒捌玖拾佰]+)"
+NUM = r"(\d+|[零一二两三四五六七八九十百千万壹贰叁肆伍陆柒捌玖拾佰仟萬]+)"
 
 def add_months(d, months):
     y = d.year + (d.month - 1 + months) // 12
@@ -93,7 +103,7 @@ def deadline_of(tender):
     return dl
 
 def bidder_of(bid):
-    for pat in [r"投标人全称\s*(?:登记为|记为|载明为|为|：|:)\s*" + COMPANY,
+    for pat in [r"投标人(?:全称|名称)\s*(?:登记为|记为|载明为|为|：|:)\s*" + COMPANY,
                 r"投标人\s*(?:为|：|:)\s*" + COMPANY,
                 r"(?:文件|响应|投标文件)由\s*" + COMPANY + r"(?:提交|出具)",
                 COMPANY + r"(?:提交|出具)(?:本|该)?(?:商务|投标)?文件"]:
@@ -107,7 +117,10 @@ def bidder_of(bid):
 
 def cert_alarms(tender, bid, dl):
     out = []
-    if not dl: return out
+    if not dl:
+        if re.search(r"证书|许可证|资质证明", bid + tender):
+            out.append("CERT 投标截止日期未识别待核: 证书有效性无法核定")
+        return out
     # tender validity rules: per cert-name and generic
     rule_by_name, generic_rule = {}, None
     for sent in sentences(tender):
@@ -138,7 +151,7 @@ def cert_alarms(tender, bid, dl):
         nm = re.search(CERTNAME, sent)
         no = re.search(CERTNO, sent)
         if nm:
-            key = ("name", re.sub(r"^(?:原|新|另一|该)", "", nm.group(1))); last_name = key
+            key = ("name", re.sub(r"^(?:原|新|另一|该|须提供|需提供|提供|提交|须提交|应提供)", "", nm.group(1))); last_name = key
         elif last_name: key = last_name
         elif no: key = ("no", norm_no(no.group(1)))
         else: key = ("sent", sent[:40])
@@ -159,17 +172,20 @@ def cert_alarms(tender, bid, dl):
         longer = [m for m in names if m != n and m.endswith(n)]
         if len(longer) == 1 and ("name", n) in groups:
             groups[("name", longer[0])].extend(groups.pop(("name", n)))
-    tender_numbers = {}
+    tender_numbers = {}; _last_tname = None
     for sent in sentences(tender):
         nm, no = re.search(CERTNAME, sent), re.search(CERTNO, sent)
-        if nm and no: tender_numbers.setdefault(nm.group(1), set()).add(norm_no(no.group(1)))
+        if nm: _last_tname = re.sub(r"^(?:原|新|另一|该|须提供|需提供|提供|提交|须提交|应提供)", "", nm.group(1))
+        if no and (nm or _last_tname):
+            tender_numbers.setdefault(_last_tname, set()).add(norm_no(no.group(1)))
     for (kind, key), sents in groups.items():
         text = "".join(sents)
         label = key if kind == "name" else "证书"
         expiries = []
-        for m in re.finditer(r"(?:有效期届满|届满日|有效截止|到期日|失效日期|有效期至|有效至|截至|最后有效日|继续有效至|延至)[^。；\n]{0,12}?" + DATE, text):
+        for m in re.finditer(r"(?:有效期届满|届满日|有效期限至|有效期截止至|有效截止日期为|有效截止|到期日|失效日期|有效期至|有效至|截至|最后有效日|继续有效至|延至)[^。；\n]{0,12}?" + DATE, text):
             d = mkdate(m)
             if d and d not in expiries: expiries.append(d)
+            elif not d: out.append(f"CERT 证书日期非法待核: {label}届满日期{m.group(1)}-{m.group(2)}-{m.group(3)}不存在")
         for m in re.finditer(DATE + r"\s*(?:为最后有效日|届满|起失效)", text):
             d = mkdate(m)
             if d and d not in expiries: expiries.append(d)
@@ -186,8 +202,8 @@ def cert_alarms(tender, bid, dl):
         elif months is None:
             months = generic_rule
         renewed_ok = any(d >= dl for d in expiries)
-        if not renewed_ok and re.search(r"续期|换发|新证书", bid):
-            for m2 in re.finditer(r"(?:有效期至|有效至|届满)[^。；\n]{0,12}?" + DATE, bid):
+        if not renewed_ok and re.search(r"续期|换发|新证书", text):
+            for m2 in re.finditer(r"(?:有效期限至|有效期至|有效至|届满)[^。；\n]{0,12}?" + DATE, text):
                 d2 = mkdate(m2)
                 if d2 and d2 >= dl and ("原" in text or "续期" in text or "新证书" in text):
                     renewed_ok = True
@@ -211,7 +227,10 @@ def cert_alarms(tender, bid, dl):
                 holder = re.sub(r"^联合体成员", "", m.group(1))
                 if "投标人" in holder or holder.startswith("均为"):
                     continue
-                if re.search(r"(?:名称)?变更证明|更名证明|更名为|名称变更|同一法人|同一主体", bid):
+                if holder in renamed and bidder in renamed:
+                    continue
+                if any(holder in x and bidder in x and re.search(r"变更|更名|同一法人|同一主体", x)
+                       for x in sentences(bid)):
                     continue
                 if holder != bidder and not any(holder in c or c in holder for c in consortium) and holder not in renamed \
                    and not holder.startswith(bidder) and bidder not in holder:
@@ -219,7 +238,7 @@ def cert_alarms(tender, bid, dl):
         # number chain
         nos = {norm_no(m.group(1)) for m in re.finditer(CERTNO, text)}
         nos = {n for n in nos if len(n) >= 4 and re.search(r"\d", n)}
-        if len(nos) > 1 and not re.search(r"原证编号|新证编号|换发|换证", text):
+        if len(nos) > 1 and not re.search(r"原证编号|新证编号", text):
             out.append(f"CERT 证书编号跨册不一致待核: {label}编号{sorted(nos)}")
         if kind == "name" and key in tender_numbers and nos and \
            not (nos & tender_numbers[key]):
@@ -227,7 +246,7 @@ def cert_alarms(tender, bid, dl):
     all_nos = {norm_no(m.group(1)) for m in re.finditer(CERTNO, bid)}
     all_nos = {n for n in all_nos if len(n) >= 4 and re.search(r"\d", n)}
     if len(all_nos) > 1 and not any("编号" in x for x in out) and \
-       not re.search(r"原证编号|新证编号|换发|换证", bid):
+       not re.search(r"原证编号|新证编号", bid):
         # only when numbers plausibly same cert: shared prefix or 同一证书 mention
         nos = sorted(all_nos)
         if "同一证书" in bid or any(a[:4] == b[:4] for i, a in enumerate(nos) for b in nos[i+1:]):
@@ -238,7 +257,7 @@ VAL = r"([^\s,，。；、：:「」“”]{1,14})"
 def _norm_val(v):
     v = re.sub(r"^(?:原值|原为|原定|所列|原列|新值为|新要求为|调整后为|调整后|新值|现为|不少于|不低于|至少)", "", v)
     v = re.sub(r"\s+", "", v).translate(str.maketrans("０１２３４５６７８９", "0123456789"))
-    v = re.sub(r"^([零一二两三四五六七八九十壹贰叁]+)(年|个月|月|天|日|小时|份|人|次|套|课时)",
+    v = re.sub(r"^([零一二两三四五六七八九十百千万壹贰叁肆伍陆柒捌玖拾佰仟萬]+)(年|个月|月|天|日|小时|份|人|次|套|课时)",
                lambda m: str(cn_num(m.group(1)) if cn_num(m.group(1)) is not None else m.group(1)) + m.group(2), v)
     m = re.fullmatch(r"(\d+)个月", v)
     if m and int(m.group(1)) % 12 == 0 and int(m.group(1)) > 0:
@@ -254,7 +273,7 @@ def _norm_val(v):
     return v
 def _val_ok(v):
     return bool(re.search(r"\d", v)) or v.endswith(("职称", "级")) or \
-        bool(re.match(r"[零一二两三四五六七八九十壹贰叁]+(?:年|个月|月|天|日|小时|份|人|次|套)", v)) or \
+        bool(re.match(r"[零一二两三四五六七八九十百千万壹贰叁肆伍陆柒捌玖拾佰仟萬]+(?:年|个月|月|天|日|小时|份|人|次|套)", v)) or \
         bool(re.match(r"每(?:半年|年|季度|月|周|\d+个月)\d+次", v))
 
 def addendum_alarms(tender, bid):
@@ -275,14 +294,13 @@ def addendum_alarms(tender, bid):
         for pat in [r"(?:由|原值|原为|原定|从)\s*[“「]?" + VAL + r"[”」]?\s*(?:现)?(?:改为|更正为|调整为|变更为|调整至|更正至|修订为|应为)\s*[“「]?" + VAL,
                     r"(?:为|是)\s*[“「]?" + VAL + r"[”」]?\s*[，,]\s*现(?:将[^，。；\n]{0,10}?)?(?:调整为|更正为|改为|变更为)\s*[“「]?" + VAL,
                     r"(?:所列|原列|原载|原文)\s*[“「]?" + VAL + r"[”」]?\s*(?:改为|更正为|调整为|变更为|应为)\s*[“「]?" + VAL]:
-            m = re.search(pat, sent)
-            if m:
+            for m in re.finditer(pat, sent):
                 old, new = _norm_val(m.group(1)), _norm_val(m.group(2))
                 look = sent[:m.start()]
                 item = _item_of(look, sent)
-                if item and old != new and _val_ok(old) and _val_ok(new):
+                if item and old != new and _val_ok(old) and _val_ok(new) and \
+                   (item, old, new) not in corrections:
                     corrections.append((item, old, new)); got = True
-                break
         if got: continue
         # front forms / no-old: 事项为X…新值 / 关于X的补遗更正：新值 / X调整为新值 / X更正如下：新值
         for pat in [r"关于\s*([\u4e00-\u9fa5]{2,10}?)(?:的)?(?:补遗更正|补遗|更正|调整)[^。；\n]{0,12}?(?:：|:|为)\s*[“「]?" + VAL,
@@ -302,9 +320,9 @@ def addendum_alarms(tender, bid):
     for item, old, new in corrections:
         if any(item in r or r in item for r in revoked_items): continue
         by_item.setdefault(item, []).append((old, new))
-    bid_n = re.sub(r"([零一二两三四五六七八九十壹贰叁]+)(年|个月|月|天|日|小时|份|人|次|套|课时)",
+    bid_n = re.sub(r"([零一二两三四五六七八九十百千万壹贰叁肆伍陆柒捌玖拾佰仟萬]+)(年|个月|月|天|日|小时|份|人|次|套|课时)",
                    lambda m: str(cn_num(m.group(1)) if cn_num(m.group(1)) is not None else m.group(1)) + m.group(2), bid)
-    main_n = re.sub(r"([零一二两三四五六七八九十壹贰叁]+)(年|个月|月|天|日|小时|份|人|次|套|课时)",
+    main_n = re.sub(r"([零一二两三四五六七八九十百千万壹贰叁肆伍陆柒捌玖拾佰仟萬]+)(年|个月|月|天|日|小时|份|人|次|套|课时)",
                     lambda m: str(cn_num(m.group(1)) if cn_num(m.group(1)) is not None else m.group(1)) + m.group(2), main)
     main_n = re.sub(r"每(半年|年|季度|月)[\u4e00-\u9fa5]{0,4}?(\d+)次",
                     lambda m: _norm_val(f"每{m.group(1)}{m.group(2)}次"), main_n)
@@ -312,6 +330,13 @@ def addendum_alarms(tender, bid):
         final_new = chain[-1][1]
         superseded = [o for o, n in chain if o and o != final_new] + \
                      [n for o, n in chain[:-1] if n != final_new]
+        if len(chain) > 1 and any(o is None for o, n in chain):  # round27: 无旧值链仍须查主文旧值
+            om = None
+            for probe in (item, re.sub(r"(?:人数|配置|周期|要求|数量|频次|时限)$", "", item)):
+                om = re.search(re.escape(probe) + r"[^。；\n]{0,25}?(\d+(?:\.\d+)?(?:年|小时|分钟|份|人|名|课时|日|天|套|次|个月|台|件|个))", main_n)
+                if om: break
+            if om and _norm_val(om.group(1)) != final_new and _norm_val(om.group(1)) not in superseded:
+                superseded.append(_norm_val(om.group(1)))
         if not superseded:  # no-old form: old value from main text same item
             om = None
             for probe in (item, re.sub(r"(?:人数|配置|周期|要求|数量|频次|时限)$", "", item)):

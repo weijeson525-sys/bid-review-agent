@@ -65,8 +65,11 @@ class Result:
 
 
 def extract_pdf(path: Path) -> Result:
-    proc = subprocess.run(["pdftotext", "-layout", str(path), "-"],
-                          capture_output=True, text=True)
+    try:
+        proc = subprocess.run(["pdftotext", "-layout", str(path), "-"],
+                              capture_output=True, text=True, timeout=300)
+    except subprocess.TimeoutExpired:
+        raise RuntimeError("pdftotext 超时300s，抽取未完成")
     if proc.returncode != 0:
         raise RuntimeError(f"pdftotext failed: {proc.stderr.strip()[:200]}")
     pages = proc.stdout.split("\f")
@@ -91,13 +94,13 @@ def extract_pdf(path: Path) -> Result:
     return Result("\n\n".join(out), warn, hard)
 
 
-def _vanish_on(rpr) -> bool:
-    """w:vanish present and not switched off (w:val=0/false/off)."""
+def _vanish_on(rpr):
+    """Tri-state (round27): True on, False explicitly off, None unset."""
     if rpr is None:
-        return False
+        return None
     v = rpr.find(f"{{{W}}}vanish")
     if v is None:
-        return False
+        return None
     return (v.get(f"{{{W}}}val") or "true").lower() not in ("0", "false", "off", "no")
 
 
@@ -125,7 +128,8 @@ def _load_styles(z, names):
         if sid not in raw or sid in seen:
             return False
         base_id, own = raw[sid]
-        styles[sid] = own or (resolve(base_id, seen + (sid,)) if base_id else False)
+        styles[sid] = own if own is not None else (
+            resolve(base_id, seen + (sid,)) if base_id else False)
         return styles[sid]
     for sid in raw:
         resolve(sid)
@@ -165,6 +169,9 @@ def _para_text(para, hidden_counter):
             pstyle = ps.get(f"{{{W}}}val")
     for run in para.iter(f"{{{W}}}r"):
         t = "".join(x.text or "" for x in run.iter(f"{{{W}}}t"))
+        _del = "".join(x.text or "" for x in run.iter(f"{{{W}}}delText"))
+        if _del:
+            parts.append(f"[[修订删除:{_del}]]")  # round27 不静默丢
         if not t:
             continue
         if _run_visible(run, pstyle):
@@ -201,6 +208,8 @@ def extract_docx(path: Path) -> Result:
                     content = child.find(f"{{{W}}}sdtContent")
                     if content is not None:
                         yield from walk(list(content))
+                elif child.tag == f"{{{W}}}customXml":
+                    yield from walk(list(child))  # round27
                 else:
                     yield child
         children = list(walk(list(body))) if body is not None else []
@@ -252,7 +261,7 @@ def extract_docx(path: Path) -> Result:
                        f"共{sum(len(h) for h in hidden)}字已剔除（不计证据）")
             warn.append(f"HIDDEN {path}: 隐藏/白字{len(hidden)}段已剔除"
                         "不计证据（防假响应）")
-    return Result("\n".join(out), warn)
+    return Result("\n".join(out), warn, hard_fail=bool(images or ole))
 
 
 # ---- XLSX (stdlib) ----
@@ -307,6 +316,8 @@ def _xlsx_sheets(path: Path):
             target = target.lstrip("/")
             if not target.startswith("xl/"):
                 target = "xl/" + target
+            import posixpath as _pp
+            target = _pp.normpath(target)  # round27: ../ 相对路径
             rows = []
             if target in names:
                 sroot = ET.fromstring(_zip_read_capped(z, target))
@@ -470,7 +481,7 @@ EXTRACTORS = {
 
 
 def sniff(path: Path):
-    head = path.read_bytes()[:8]
+    with path.open("rb") as _f: head = _f.read(8)  # round27
     if head.startswith(b"%PDF"):
         return ".pdf"
     if head.startswith(b"\xd0\xcf\x11\xe0"):

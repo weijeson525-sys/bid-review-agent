@@ -34,27 +34,36 @@ CONTRA = [re.compile(r"以[^，。；]{2,20}为准"),
 
 
 def units_of(text):
-    """Return (unit_label, {int: text}) for p./¶/L coordinates."""
-    label, units, cur, buf = "p.", {}, None, []
+    """Return (unit_label, {int: text}). Mixed coordinate systems:
+    keep first-seen label's units, later other-label units get offset
+    keys instead of overwriting (round27)."""
+    label, units, cur, buf = None, {}, None, []
     for line in text.splitlines():
         m = MARKER.search(line)
         num = None
         if m:
             if m.group(2):
-                label, num = "p.", int(m.group(2))
+                _lab, num = "p.", int(m.group(2))
             elif m.group(3):
-                label, num = "¶", int(m.group(3))
+                _lab, num = "¶", int(m.group(3))
             elif m.group(4):
-                label, num = "L", int(m.group(4))
+                _lab, num = "L", int(m.group(4))
+            else:
+                _lab = None
+            if _lab:
+                if label is None:
+                    label = _lab
+                elif _lab != label:
+                    num += 1000000  # 异坐标不覆盖, 排序在后
         if num is not None:
             if cur is not None:
-                units[cur] = "\n".join(buf)
+                units[cur] = units.get(cur, "") + ("\n" if cur in units else "") + "\n".join(buf)
             cur, buf = num, [MARKER.sub("", line).strip()]
         else:
             buf.append(line)
     if cur is not None:
-        units[cur] = "\n".join(buf)
-    return label, units
+        units[cur] = units.get(cur, "") + ("\n" if cur in units else "") + "\n".join(buf)
+    return label or "p.", units
 
 
 def main() -> int:
@@ -123,10 +132,10 @@ def main() -> int:
     ordered = sorted(chapters.items(), key=lambda kv: kv[1])
     seen, deduped, dropped = set(), [], 0
     for title, start in ordered:
-        if start in seen:
+        if (start, title) in seen:  # round27 同页不同章保留
             dropped += 1
             continue
-        seen.add(start)
+        seen.add((start, title))
         deduped.append((title, start))
     ordered = deduped
     if dropped:
@@ -153,11 +162,11 @@ def main() -> int:
         cited = set(int(x) for x in re.findall(r"¶(\d+)", report))
     uncited = []
     for i, (title, start) in enumerate(ordered):
-        end = ordered[i + 1][1] - 1 if i + 1 < len(ordered) else maxu
+        end = max(start, ordered[i + 1][1] - 1) if i + 1 < len(ordered) else maxu
         span = range(start, end + 1)
         hits = [u for u in span if u in cited]
         flag = ""
-        if args.report and not hits and end - start >= 2:
+        if args.report and not hits and end - start >= 0:  # round27 短章也查
             flag = f" ⚠️ 报告未引用本章任何{unit_name}"
             uncited.append(title)
         elif args.report and end - start + 1 >= 10 and \

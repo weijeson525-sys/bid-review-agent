@@ -81,9 +81,8 @@ def claimed_projects(text):
     sec = perf_section(text)
     n = 0
     for ln in sec.splitlines():
-        if re.search(r"20\d{2}\s*年", ln) and re.search(
-                r"项目|工程|万元|合同", ln):
-            n += 1
+        if re.search(r"项目|工程|万元|合同", ln):
+            n += len(re.findall(r"20\d{2}\s*年", ln))  # round27 同行多项目
     m = re.search(r"(?:完成|提供|同类项目|类似业绩)[^。\n]{0,12}?(\d+)\s*项", text)
     declared = int(m.group(1)) if m else None
     return max(n, declared or 0), declared, n
@@ -92,8 +91,10 @@ def claimed_projects(text):
 def check_perf(text):
     claimed, declared, listed = claimed_projects(text)
     rings = []
+    _ev_text = "\n".join(ln for ln in text.splitlines()
+                          if not re.search(r"应提供|须提供|评审要求|要求[:：]|应提交|须提交", ln))
     for name, rx in PERF_RINGS:
-        mentions = len(rx.findall(text))
+        mentions = len(rx.findall(_ev_text))  # round27 要求句不算证明
         # 合同 ring: contract-amount mentions in the业绩 list are claims,
         # not proof; the regex already excludes 合同金额/合同签订于.
         need = claimed
@@ -121,11 +122,12 @@ def check_persons(text, deadline, require_social):
             # window: all lines mentioning this name
             win = "\n".join(ln for ln in text.splitlines() if name in ln)
             cert = bool(CERT_WORDS.search(win))
-            cert_no = bool(re.search(r"证书编号|注册编号|编号[:：]?\s*[A-Za-z0-9]",
-                                     win))
+            cert_no = bool(re.search(r"证书编号|注册编号|执业[^\n]{0,6}编号",
+                                     win))  # round27 身份证编号不冒充
             expiry_ok = None
             if deadline:
-                ds = [d for d, _ in find_dates(win)]
+                ds = [d for ln in win.splitlines() if EXPIRY_HINT.search(ln)
+                      for d, _ in find_dates(ln)]  # round27 任意日期不冒充有效期
                 expiry_ok = any(d >= deadline for d in ds) if ds else None
             social = bool(re.search(r"社保|社会保险", win))
             missing = []

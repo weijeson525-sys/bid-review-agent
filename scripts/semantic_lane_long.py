@@ -196,6 +196,10 @@ def numeric_variants(text):
             yuan_s = str(int(yuan)) if yuan == int(yuan) else str(yuan)
             add(yuan_s, canon)
             add(yuan_s + "元", canon)
+        if unit == "年":  # round27: 两年<->24个月
+            add(str(int(val * 12)) + "个月", val * 12)
+        if unit == "月" and val >= 12 and val % 12 == 0:
+            add(str(int(val // 12)) + "年", val)
         if unit == "元" and val >= 10000:
             wan = val / 10000
             add((str(int(wan)) if wan == int(wan) else str(wan)) + "万元",
@@ -209,6 +213,10 @@ def numeric_variants(text):
         add(m.group(1), canon)
         add(str(val), canon)
         add(str(val) + unit, canon)
+        if unit == "年":
+            add(str(val * 12) + "个月", val * 12)
+        if unit == "月" and val >= 12 and val % 12 == 0:
+            add(str(val // 12) + "年", float(val))
         if unit in ("%", "％"):
             add("百分之" + m.group(1), canon)
     # 百分之X in clause -> X% variant
@@ -529,7 +537,7 @@ def validity_guard(clause_text, evidence, reason, tender=""):
 
 _ADDENDUM_CHANGE = re.compile(
     r"(?:改为|调整为|变更为|更正为|修改为|调至|提高至|降低至|"
-    r"延长至|缩短至|增至|减至)\s*(\d+(?:\.\d+)?)\s*"
+    r"延长至|缩短至|增至|减至)\s*(\d+(?:\.\d+)?|[零一二两三四五六七八九十百千万]+)\s*"
     r"(小时|分钟|天|日|年|个月|月|人|名|课时|次|份|组|台|套|%|％|万元|元)")
 _LE_DIRECTION = re.compile(r"时限|工期|天内|小时内|不超过|不高于|"
                            r"至多|上限|限价")
@@ -537,7 +545,8 @@ _GE_DIRECTION = re.compile(r"不少于|不低于|至少|不得少于|不低于")
 _UNIT_NORM = {"分钟": ("小时", 1 / 60), "小时": ("小时", 1),
               "元": ("万元", 1 / 10000), "万元": ("万元", 1),
               "名": ("人", 1), "人": ("人", 1),
-              "日": ("天", 1), "天": ("天", 1)}
+              "日": ("天", 1), "天": ("天", 1),
+              "年": ("月", 12), "个月": ("月", 1), "月": ("月", 1)}  # round27 年月归一
 
 
 def addendum_guard(clause_text, evidence, tender=""):
@@ -561,10 +570,18 @@ def addendum_guard(clause_text, evidence, tender=""):
         u = u.replace("％", "%")
         base_u, factor = _UNIT_NORM.get(u, (u, 1))
         return v * factor, base_u
-    ev_nums = [norm_num(float(v), u) for v, u in re.findall(
-        r"(?<![\d.])(\d{1,12}(?:\.\d+)?)\s*"
+    def _numval(v):
+        return float(v) if v[0].isdigit() else float(cn_to_num(v) or 0)
+    # round27: 证据数字绑定义务分句, 无关同单位数字不解围
+    _segs = [x for x in re.split(r"[；;。\n]", evidence or "") if x.strip()]
+    _cb = _content_bigrams(clause_text)
+    _bound = [x for x in _segs if len(_cb & _content_bigrams(x)) >= 2]
+    _ev_src = "；".join(_bound) if _bound else (evidence or "")
+    ev_nums = [norm_num(_numval(v), u) for v, u in re.findall(
+        r"(?<![\d.])(\d{1,12}(?:\.\d+)?|[零一二两三四五六七八九十百千万]+)\s*"
         r"(小时|分钟|天|日|年|个月|月|人|名|课时|"
-        r"次|份|组|台|套|%|％|万元|元)", evidence or "")]
+        r"次|份|组|台|套|%|％|万元|元)", _ev_src)]
+    ev_nums = [(v, u) for v, u in ev_nums if v]
     if not ev_nums:
         return False, ""
     clause_bg = _content_bigrams(clause_text)
@@ -579,7 +596,7 @@ def addendum_guard(clause_text, evidence, tender=""):
             ev_overlap = len(ev_bg & _content_bigrams(sent))
             if overlap < 3 and ev_overlap < 3:
                 continue
-            val, unit = norm_num(float(m.group(1)), m.group(2))
+            val, unit = norm_num(float(m.group(1)) if m.group(1)[0].isdigit() else float(cn_to_num(m.group(1)) or 0), m.group(2))
             changes.append((sent, val, unit))
     # last addendum wins per unit among mutually-overlapping sents
     kept = []
@@ -897,16 +914,16 @@ def judge_batch_chunked_long(tender, bid, clauses, chunk_chars=CHUNK_CHARS,
             for cid, hits in rmap.items()}
     if _omitted and len(clauses) > 1:
         _mid = len(clauses) // 2
-        _raws, _secs, _rmaps, _shapes = [], 0, {}, []
+        _raws, _secs, _rmaps, _shapes, _pcs = [], 0, {}, [], [0]
         for _part in (clauses[:_mid], clauses[_mid:]):
             _raw, _sec, _rm, _pc, _shape = judge_batch_chunked_long(
                 tender, bid, _part, chunk_chars=chunk_chars, topk=topk,
                 note=note, batch_token_ceiling=batch_token_ceiling)
-            _raws.append(_raw); _secs += _sec or 0
+            _raws.append(_raw); _secs += _sec or 0; _pcs[0] += _pc or 0
             _rmaps.update(_rm); _shapes.append(_shape)
         _merged = _merge_raws(_raws)
         return (json.dumps(_merged, ensure_ascii=False), _secs,
-                _rmaps, 0, _shapes[0])
+                _rmaps, _pcs[0] if _pcs else 0, '+'.join(str(x) for x in _shapes))
     excerpt = "\n\n".join(
         "[%s%s]\n%s" % (h["id"],
                         (" " + h["volume"]) if h.get("volume") else "",
@@ -934,18 +951,20 @@ def judge_batch_chunked_long(tender, bid, clauses, chunk_chars=CHUNK_CHARS,
               base._batch_tail(clauses, _note))
     if len(prompt) > 19500 and len(clauses) > 1:
         _mid = len(clauses) // 2
-        _raws, _secs, _rmaps, _shapes = [], 0, {}, []
+        _raws, _secs, _rmaps, _shapes, _pcs = [], 0, {}, [], [0]
         for _part in (clauses[:_mid], clauses[_mid:]):
             _raw, _sec, _rm, _pc, _shape = judge_batch_chunked_long(
                 tender, bid, _part, chunk_chars=chunk_chars, topk=topk,
                 note=note, batch_token_ceiling=batch_token_ceiling)
-            _raws.append(_raw); _secs += _sec or 0
+            _raws.append(_raw); _secs += _sec or 0; _pcs[0] += _pc or 0
             _rmaps.update(_rm); _shapes.append(_shape)
         _merged = _merge_raws(_raws)
         return (json.dumps(_merged, ensure_ascii=False), _secs,
-                _rmaps, len(prompt), _shapes[0])
+                _rmaps, _pcs[0], '+'.join(str(x) for x in _shapes))
     if len(prompt) > 19500:
-        prompt = prompt[:19500] + "\n[超长条款已截断，须人工复核未入模部分]"
+        # round27: 保头保尾(协议尾部在末尾), 中段截断并明示
+        prompt = (prompt[:12000] + "\n[超长内容中段已截断，须人工复核未入模部分]\n"
+                  + prompt[-7000:])
     raw, sec, shape = base._call_pool(
         prompt, n_clauses=len(clauses),
         batch_token_ceiling=batch_token_ceiling)
