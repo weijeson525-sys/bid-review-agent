@@ -51,6 +51,30 @@ def normalised_evidence_key(evidence):
     return re.sub(r"\d+(?:\.\d+)?", _num, s)
 
 
+def canon_guard(original_verdict, proposed_verdict, proposed_evidence_key,
+                recompute_evidence_key, recompute_ran=False):
+    """round25 borrow W02 F204/F205 canon_guard (fleet-archive, mechanism
+    only): a normalised-key grouping that would CHANGE the winner is
+    allowed only when its key exactly matches a deterministic recompute
+    key that actually ran; otherwise keep the original verdict
+    (fail-closed). Same-verdict proposals need no guard. Caveat from
+    F205: guard ceiling = recompute correctness; imperfect-recompute
+    family still unverified upstream, so callers must log the record.
+    Returns (verdict, record dict for audit)."""
+    rec = {"original": original_verdict, "proposed": proposed_verdict,
+           "want_change": proposed_verdict != original_verdict,
+           "recompute_ran": bool(recompute_ran), "allowed": False}
+    if not rec["want_change"]:
+        rec["allowed"] = True; rec["reason"] = "same_verdict"
+        return original_verdict, rec
+    if recompute_ran and proposed_evidence_key and \
+            proposed_evidence_key == recompute_evidence_key:
+        rec["allowed"] = True; rec["reason"] = "recompute_key_match"
+        return proposed_verdict, rec
+    rec["reason"] = "fail_closed_keep_original"
+    return original_verdict, rec
+
+
 def evidence_type(evidence):
     """F180 analogue: pure numeric/date evidence vs entity text."""
     ev = (evidence or "").strip()

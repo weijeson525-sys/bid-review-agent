@@ -118,6 +118,17 @@ def guard_keep(h):
     # line, so no whole-line blank skip here.
     if cc.contract_shape_name(text):
         return True
+    # round25: 联合体协议实质碎行永不降级 (round24 true loss 4/4:
+    # 自愿组成联合体/订立联合体协议/承诺代表联合体各成员). Narrow:
+    # policy/background 联合体 sentences (鼓励组成/允许联合体/价格扣除)
+    # do not trigger. Guard-only接入: round25 paired fresh600 showed
+    # prompt narrow口径 raised remaining false alarms (31.0% vs old
+    # 29.3%) while cutting true loss, so prompts were NOT landed.
+    if re.search(r"自愿组成[^。；]{0,24}联合体|订立[^。；]{0,12}联合体[^。；]{0,8}协议"
+                 r"|联合体协议书|承诺[^。；]{0,24}代表[^。；]{0,12}联合\s*体各成员"
+                 r"|联合体[^。；]{0,16}订立[^。；]{0,8}协议"
+                 r"|联合体各成员[^。；]{0,24}(承诺|承担连带|共同)", text):
+        return True
     # round20 procedural-narration governance: pointer lines （详见前附表/
     # 公告/第X条） and negation-exclusion lines （不作为无效/不导致无效）
     # are the largest remaining false-alarm shapes; judges downgrade

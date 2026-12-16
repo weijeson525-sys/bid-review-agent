@@ -37,6 +37,7 @@ Exit 2 on RISK.
 """
 import argparse
 import re
+import unicodedata
 from calendar import monthrange
 from datetime import date, timedelta
 
@@ -82,6 +83,8 @@ def find_periods(text):
                 re.escape(lab) + r"([^。；\n]{0,26}?)(\d+)\s*(年|个月|月|日历天|天|日)",
                 text):
             mid, n, unit = m.group(1), int(m.group(2)), m.group(3)
+            if n <= 0 or mid.rstrip().endswith(("-", "－", "负")):
+                continue  # round25: negative/zero period never read as positive
             if re.search(r"届满|到期|至\s*$", mid):
                 continue
             if unit == "年" and n > 50:
@@ -100,8 +103,8 @@ def find_periods(text):
     for m in re.finditer(r"(\d+)\s*(年|个月|月)\s*(?:免费)?(?:质保|保修|质量保证)",
                          text):
         n, unit = int(m.group(1)), m.group(2)
-        if unit == "年" and n > 50:
-            continue
+        if n <= 0 or (unit == "年" and n > 50) or (unit in ("个月", "月") and n > 600):
+            continue  # round25: suffix form same caps
         periods.append(("质保期", n * 12 if unit == "年" else n, 0,
                         m.start(), m.group(0)[:60]))
     out = []
@@ -120,8 +123,21 @@ def main() -> int:
     ap.add_argument("--deadline")
     ap.add_argument("--effective")
     a = ap.parse_args()
-    text = read_input(a.file)
-    tender = read_input(a.tender) if a.tender else ""
+    text = unicodedata.normalize("NFKC", read_input(a.file))
+    tender = unicodedata.normalize("NFKC", read_input(a.tender)) if a.tender else ""
+    def _cn_date(s):
+        cn = {"零":0,"〇":0,"一":1,"二":2,"三":3,"四":4,"五":5,"六":6,"七":7,"八":8,"九":9}
+        def yr(m):
+            y = "".join(str(cn[c]) for c in m.group(1))
+            mo = m.group(2); d = m.group(3)
+            def num(x):
+                if x.startswith("十"): return 10 + (cn[x[1]] if len(x) > 1 else 0)
+                if "十" in x:
+                    a_, b_ = x.split("十"); return cn[a_]*10 + (cn[b_] if b_ else 0)
+                return cn[x]
+            return f"{y}-{num(mo):02d}-{num(d):02d}"
+        return re.sub(r"([零〇一二三四五六七八九]{4})年([一二三四五六七八九十]{1,3})月([一二三四五六七八九十]{1,3})日", yr, s)
+    text, tender = _cn_date(text), _cn_date(tender)
     risks = 0
 
     def flag(msg):
@@ -145,11 +161,20 @@ def main() -> int:
     for lab, months, days, pos, ctx in periods:
         want = (["竣工", "验收", "交付", "起算"] if lab != "有效期"
                 else ["签订", "生效", "签发", "起算"])
+        _am = re.search(r"自(验收|竣工|交付|签订|生效|开工)之日起算", text[max(0,pos-30):pos+80])
+        if _am: want = [_am.group(1), "起算"]
         cand = [x for x in starts if x[0] in want and abs(x[2] - pos) <= 500]
         local_ends = [x for x in ends if abs(x[2] - pos) <= 500]
         if not cand or not local_ends:
             continue
         elab, edt, _, ectx = min(local_ends, key=lambda e: abs(e[2] - pos))
+        # round25: inverted start/end is a finding, not a filter
+        _near = min(cand, key=lambda x: abs(x[2] - pos))
+        if _near[1] > edt:
+            if (edt, _near[1]) not in reported:
+                reported.add((edt, _near[1])); flagged_ends.add(edt)
+                flag(f"{lab}起止倒置: 起算{_near[0]}{_near[1]} 晚于届满{edt}")
+            continue
         cand = [x for x in cand if x[1] <= edt]
         if not cand:
             continue
@@ -175,28 +200,37 @@ def main() -> int:
             text):
         sdt, edt = mk(*m.groups()[:3]), mk(*m.groups()[3:6])
         n = int(m.group(7))
-        if sdt and edt and (edt - sdt).days != n:
+        _incl = "含起止" in m.group(0) or "含起算日" in text[m.end():m.end()+20]
+        if sdt and edt and (edt - sdt).days != n and not (_incl and (edt - sdt).days == n - 1):
             flag(f"有效期天数与起止日期不符: 自{sdt}起至{edt}止日期差"
                  f"{(edt - sdt).days}天 != 声称{n}日历天 "
                  f"(日期差口径期满应为{sdt + timedelta(days=n)}; "
                  f"含起算日口径为{(edt - sdt).days + 1}天, 人工确认口径)")
-    if a.deadline:
-        dl = mk(*a.deadline.split("-"))
-        for m in re.finditer(r"有效期[^。；\n]{0,12}?(\d+)\s*(?:日历天|天)", text):
+    _dl_src = a.deadline
+    if not _dl_src and tender:
+        _am = list(re.finditer(r"(?:补遗|作废|改为|更正为)[^。；\n]{0,30}?投标截止[^。；\n]{0,20}?" + DATE, tender)) or \
+              list(re.finditer(r"投标截止[^。；\n]{0,14}?" + DATE, tender))
+        if _am:
+            _d = mk(*_am[-1].groups())
+            if _d: _dl_src = _d.isoformat()
+    if _dl_src:
+        dl = mk(*_dl_src.split("-"))
+        _seen = set()
+        for m in re.finditer(r"投标(?:文件)?有效期[^。；\n]{0,12}?(\d+)\s*(?:日历天|天)", text):
             n = int(m.group(1))
-            if n > 3650:
-                continue
-            for em in re.finditer(r"有效期(?:截止|至|到期)[^。；\n]{0,10}?" + DATE, text):
+            if n > 3650 or n <= 0: continue
+            for em in re.finditer(r"投标(?:文件)?有效期(?:截止|至|到期)[^。；\n]{0,10}?" + DATE, text):
+                if abs(em.start() - m.start()) > 300: continue
                 edt = mk(*em.groups())
-                if edt and dl and edt != dl + timedelta(days=n) \
-                        and edt != dl + timedelta(days=n - 1):
-                    flag(f"有效期截止日不符: 截止{dl}+{n}天应至"
-                         f"{dl + timedelta(days=n)}(含起算日"
-                         f"{dl + timedelta(days=n - 1)}), 文中{edt}")
+                if edt and dl and edt != dl + timedelta(days=n) and edt != dl + timedelta(days=n - 1) and (n, edt) not in _seen:
+                    _seen.add((n, edt))
+                    flag(f"有效期截止日不符: 截止{dl}+{n}天应至{dl + timedelta(days=n)}(含起算日{dl + timedelta(days=n - 1)}), 文中{edt}")
 
     for para in [p for p in re.split(r"\n\s*\n|\n", text) if p.strip()]:
-        if "业绩" in para or "证明材料" in para:
-            continue
+        # round25: drop only history sentences; negated mention keeps para
+        para = "。".join(s for s in re.split(r"。", para)
+                         if not (("业绩" in s or "证明材料" in s)
+                                 and not re.search(r"不引用|不涉及|无业绩|未引用", s)))
         chain = {}
         for lab in ["合同签订", "开工", "竣工", "验收"]:
             ds = [d for l, d, p, c in labelled_dates(para, [lab])
@@ -245,6 +279,8 @@ def main() -> int:
                     r"(?:项目工期|总工期|合同工期)[：:\s为]*(\d+)\s*(?:个)?(?:日历天|天)",
                     text)}
                 durs = sorted(all_durs) if len(all_durs) == 1 else []
+            if len(set(durs)) > 1:
+                flag(f"工期声明冲突: 同段多个工期{sorted(set(durs))}日历天, 待人工确认 | {para.strip()[:80]}")
             if sdt and durs:
                 span = (min(done) - sdt).days
                 if all(span not in (n, n - 1) for n in durs):
@@ -252,6 +288,8 @@ def main() -> int:
                          f"{min(done)}跨度{span}天 != 声称工期{durs}日历天 "
                          f"(提前/延后须有据, 人工确认) | {para.strip()[:80]}")
 
+    if re.search(r"工期[^。；\n]{0,12}\d+\s*个?工作日", text):
+        print("未核 工期为工作日口径: 无地区/年份节假日日历输入, 不按日历天校验")
     eff = mk(*a.effective.split("-")) if a.effective else None
     if eff is None:
         for src in (tender, text):
@@ -287,16 +325,24 @@ def main() -> int:
     # --- round16 lane: 证书/授权有效期覆盖投标截止日 ---
     deadline = mk(*a.deadline.split("-")) if a.deadline else None
     if deadline is None and tender:
-        m = (re.search(r"投标截止(?:时间|日期|日)?[^。；\n]{0,14}?" + DATE,
-                       tender)
-             or re.search(DATE + r"[^。；\n]{0,10}?投标截止", tender))
-        if m:
-            deadline = mk(*m.groups())
+        _ms = list(re.finditer(r"(?:补遗|作废|改为|更正为)[^。；\n]{0,30}?投标截止[^。；\n]{0,20}?" + DATE, tender)) or \
+              list(re.finditer(r"投标截止(?:时间|日期|日)?[^。；\n]{0,14}?" + DATE, tender)) or \
+              list(re.finditer(DATE + r"[^。；\n]{0,10}?投标截止", tender))
+        if _ms:
+            deadline = mk(*_ms[-1].groups())
     cert_ends = {}
+    for m in re.finditer(r"(?:证书|授权|资质|许可证)[^。；\n]{0,40}?有效期(?:为|自)\s*" + DATE + r"\s*(?:至|到|-)\s*" + DATE, text):
+        dt = mk(*m.groups()[3:6])
+        if dt: cert_ends.setdefault(dt, m.group(0)[:80])
+    for m in re.finditer(r"有效期(?:至|到|为)\s*" + DATE, text):
+        if mk(*m.groups()) is None:
+            print(f"未核 有效期日期非法不可解析: {m.group(0)[:60]}")
     for m in re.finditer(
             r"(证书|授权|资质|许可证|资格证)[^。；\n]{0,70}?"
             r"有效期(?:截止)?(?:至|到|为|：|:)?\s*" + DATE, text):
         dt = mk(*m.groups()[1:4])
+        if re.match(r"\s*(?:至|到|-)", text[m.end():m.end()+4]):
+            continue  # range start, end captured by range lane
         if dt and "投标" not in m.group(0):
             cert_ends.setdefault(dt, m.group(0)[:80])
     for m in re.finditer(r"有效期(?:截止)?(?:至|到)\s*" + DATE, text):
@@ -318,8 +364,8 @@ def main() -> int:
     def sentence_pairs(src):
         pairs = []
         for sent in re.split(r"[。；\n]", src):
-            if "届满" not in sent:
-                continue
+            if "届满" not in sent or not re.search(r"质保|保修|缺陷责任|质量保证", sent):
+                continue  # round25: unrelated expiry sentences are not warranty pairs
             ds = [mk(*m.groups()) for m in re.finditer(DATE, sent)]
             ds = [x for x in ds if x]
             if len(ds) >= 2:
@@ -335,7 +381,7 @@ def main() -> int:
                 flag(f"质保届满日与招标示例不符: 起算{bstart} 招标示例"
                      f"届满{texp}, 标书届满{bexp} "
                      f"差{(bexp - texp).days}天 | {bctx}")
-    if re.search(r"前一日|减一\s*天|对应日前", tender + text):
+    if re.search(r"(?:质保|保修|届满)[^。；\n]{0,40}(?:前一日|减一\s*天|对应日前)|(?:前一日|减一\s*天)[^。；\n]{0,40}(?:质保|保修|届满)", tender + text):
         for bstart, bexp, bctx in bid_pairs:
             if bexp in flagged_ends:
                 continue
@@ -350,8 +396,9 @@ def main() -> int:
     # --- round16 lane: 跨段计划验收 < 计划竣工 (业绩段除外) ---
     plan_done, plan_acc = [], []
     for para in [p for p in re.split(r"\n\s*\n|\n", text) if p.strip()]:
-        if "业绩" in para or "证明材料" in para:
-            continue
+        para = "。".join(s for s in re.split(r"。", para)
+                         if not (("业绩" in s or "证明材料" in s)
+                                 and not re.search(r"不引用|不涉及|无业绩|未引用", s)))
         if not re.search(r"计划|拟于|承诺|我公司", para):
             continue
         for m in re.finditer(

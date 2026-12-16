@@ -14,7 +14,9 @@ Exit 2 if alarms, 0 if none, 2+stderr on empty input. Never guesses missing link
 """
 import re, sys, datetime, collections
 
-def num(s): return float(s.replace(",", ""))
+def num(s):
+    s=s.replace(",","")
+    return float(s) if s and s not in (".","-") else 0.0
 
 DATE = r"(\d{4})\s*(?:年|[-/.])\s*(\d{1,2})\s*(?:月|[-/.])\s*(\d{1,2})\s*日?"
 def mkdate(m, base=1):
@@ -24,12 +26,19 @@ def mkdate(m, base=1):
 COMPANY = r"([\u4e00-\u9fa5A-Za-z0-9]{4,30}?(?:有限公司|公司))"
 VAL = r"([^\s,，。；、：:「」“”]{1,14})"
 
+_CN={"零":0,"一":1,"二":2,"两":2,"三":3,"四":4,"五":5,"六":6,"七":7,"八":8,"九":9,"十":10,"壹":1,"贰":2,"叁":3}
 def _val_ok(v):
-    return bool(re.search(r"\d", v)) or v.endswith(("职称", "级"))
+    return bool(re.search(r"\d", v)) or v.endswith(("职称", "级")) or bool(re.match(r"[零一二两三四五六七八九十壹贰叁]+(?:年|个月|月|天|日|小时|份|人|次|套)", v))
 
 def _norm_val(v):
     v = re.sub(r"^(?:原值|原为|原定|所列|原列)", "", v)
-    return re.sub(r"\s+", "", v).translate(str.maketrans("０１２３４５６７８９", "0123456789"))
+    v = re.sub(r"\s+", "", v).translate(str.maketrans("０１２３４５６７８９", "0123456789"))
+    v = re.sub(r"^([零一二两三四五六七八九十壹贰叁]+)(年|个月|月|天|日|小时|份|人|次|套)",
+               lambda m: str(_CN.get(m.group(1), m.group(1))) + m.group(2), v)
+    m = re.fullmatch(r"(\d+)个月", v)
+    if m and int(m.group(1)) % 12 == 0 and int(m.group(1)) > 0:
+        v = f"{int(m.group(1))//12}年"
+    return v
 
 def alarms(tender, bid):
     out = []
@@ -43,7 +52,7 @@ def alarms(tender, bid):
     m = re.search(r"(?:增值税)?税率[^%\d]{0,8}(\d+(?:\.\d+)?)\s*%", bid) or \
         re.search(r"(?:增值税)?税率[^%\d]{0,8}(\d+(?:\.\d+)?)\s*%", tender)
     if m: rate = float(m.group(1))
-    if cap:
+    if cap is not None:
         tax_alarm = None
         for m in re.finditer(r"(?:投标总价|总报价|报价总价|投标报价|报价合计|总价)[^。；\n]{0,25}?([\d,]+(?:\.\d+)?)\s*(万元|元)", bid):
             prefix = bid[max(0, m.start()-6):m.start()]
@@ -52,7 +61,7 @@ def alarms(tender, bid):
             val = num(m.group(1)) * (1 if m.group(2) == "万元" else 1e-4)
             is_excl = "不含税" in suffix or "不含税" in prefix or ("不含税" in seg and "含税" not in prefix and "含税" not in suffix)
             is_incl = not is_excl and ("含税" in prefix or "含税" in suffix)
-            if is_excl and rate:
+            if is_excl and rate is not None:
                 incl = val * (1 + rate/100)
                 if incl > cap + 1e-9:
                     tax_alarm = f"TAX 超限价: 不含税总价{val}万元×(1+{rate}%)={incl:.2f}万元 > 含税限价{cap}万元"
@@ -63,12 +72,14 @@ def alarms(tender, bid):
         if tax_alarm: out.append(tax_alarm)
 
     # --- scope merge: partitioned counts vs merged requirement ---
-    req = None
-    for m in re.finditer(r"(?:合并|合计|总计)[^。；\n]{0,40}?(?:须|应|不得少于|不少于|达到|达|≥|>=)[^。；\n0-9]{0,25}?(\d+)\s*(组|套|台|人|个|间|处)", tender):
-        req = (int(m.group(1)), m.group(2)); break
+    req = None; req_obj = ""
+    for m in re.finditer(r"(?:合并|合计|总计)[^。；\n]{0,40}?(?:须|应|不得少于|不少于|达到|达|≥|>=)[^。；\n0-9]{0,25}?(\d+)\s*(组|套|台|人|个|间|处)([\u4e00-\u9fa5]{2,8})?", tender):
+        req = (int(m.group(1)), m.group(2)); req_obj = (m.group(3) or "").strip("，。；"); break
     if req:
         parts = {}
         for m in re.finditer(r"([\u4e00-\u9fa5]{1,5}?(?:展厅|厅|区|层|馆|楼|室))[^。；\n]{0,20}?(\d+)\s*" + req[1], bid):
+            if req_obj and req_obj not in m.group(0):
+                continue  # round25: unrelated same-unit objects cannot fill gap
             name = m.group(1)
             if name.startswith(("两", "合并", "合计", "总计", "各", "每")) or "合并" in name:
                 continue
@@ -78,8 +89,8 @@ def alarms(tender, bid):
 
     # --- addendum override ---
     add = ""
-    mm = re.search(r"===\s*tender_addendum\s*===(.*?)(?====|\Z)", tender, re.S)
-    if mm: add = mm.group(1)
+    blocks = re.findall(r"===\s*tender_addendum\s*===(.*?)(?====|\Z)", tender, re.S)
+    if blocks: add = "\n".join(blocks)  # round25: all addenda, chain resolved below
     elif "补遗" in tender: add = tender[tender.index("补遗"):]
     main = tender.split("tender_addendum")[0]
     corrections = []  # (item, old, new)
@@ -117,17 +128,30 @@ def alarms(tender, bid):
         om = re.search(re.escape(item) + r"[^。；\n]{0,16}?(\d+(?:\.\d+)?(?:年|小时|份|人|课时|日|天|套|次|个月)|每月\d+次|[高中低]级职称)", main)
         if om and _norm_val(om.group(1)) != new:
             corrections.append((item, _norm_val(om.group(1)), new))
-    seen_items = set(); seen_pairs = set()
-    for item, old, new in corrections:
-        if item in seen_items or (old, new) in seen_pairs: continue
+    # round25: dedup by (item,old,new) only -- same pair on different
+    # items are independent; same item chain: final new wins, any
+    # superseded value in bid alarms; negated new mention != commit;
+    # old+new coexisting = conflict, never auto-compliant.
+    dedup = list(dict.fromkeys(corrections))
+    by_item = {}
+    for item, old, new in dedup: by_item.setdefault(item, []).append((old, new))
+    for item, chain in by_item.items():
+        final_new = chain[-1][1]
+        superseded = [o for o, n in chain if o != final_new] + \
+                     [n for o, n in chain[:-1] if n != final_new]
         key = item[-6:] if len(item) > 6 else item
-        bid_hit = re.search(re.escape(key) + r"[^。；\n]{0,25}" + re.escape(old), bid) or \
-                  re.search(re.escape(old) + r"[^。；\n]{0,12}" + re.escape(key), bid)
-        if not bid_hit: continue
-        if re.search(re.escape(key) + r"[^。；\n]{0,25}" + re.escape(new), bid):
-            continue  # bid commits new value: compliant
-        seen_items.add(item); seen_pairs.add((old, new))
-        out.append(f"ADDENDUM 补遗覆盖未响应: {item}已由{old}改为{new},投标仍为{old}")
+        bid_n = re.sub(r"([零一二两三四五六七八九十壹贰叁]+)(年|个月|月|天|日|小时|份|人|次|套)",
+                       lambda m: str(_CN.get(m.group(1), m.group(1))) + m.group(2), bid)
+        def _hit(val):
+            return re.search(re.escape(key) + r"[^。；\n]{0,25}" + re.escape(val), bid_n) or \
+                   re.search(re.escape(val) + r"[^。；\n]{0,12}" + re.escape(key), bid_n)
+        hit_old = next((v for v in dict.fromkeys(superseded) if _hit(v)), None)
+        if not hit_old: continue
+        new_hits = [m for m in re.finditer(re.escape(key) + r"[^。；\n]{0,25}" + re.escape(final_new), bid_n)]
+        committed = any(not re.search(r"不采用|不执行|拒绝|未采用|不按|并非|不得采用",
+                                      bid[max(0, m.start()-10):m.end()+10]) for m in new_hits)
+        if committed and not hit_old: continue
+        out.append(f"ADDENDUM 补遗覆盖未响应: {item}已改为{final_new},投标仍见旧值{hit_old}" + ("(新旧并存/否定新值,待核)" if new_hits else ""))
 
     # --- alias legal person ---
     bidder = None
@@ -138,7 +162,7 @@ def alarms(tender, bid):
                 COMPANY + r"(?:提交|出具)"]:
         m = re.search(pat, bid)
         if m:
-            bidder = re.split(r"[为由]", m.group(1))[-1]
+            bidder = re.sub(r"^(?:为|由)", "", m.group(1))  # round25: keep 华为/由 inside name
             break
     if not bidder:
         cnt = collections.Counter(re.findall(COMPANY, bid))
@@ -157,7 +181,7 @@ def alarms(tender, bid):
                 full, short = m.group(1), m.group(2)
             else:
                 short, full = m.group(1), m.group(2)
-            alias.setdefault(short, full)
+            alias[short] = full  # round25: later correction wins
             alias_spans.append(m.span())
     if bidder and alias:
         rest = bid
@@ -165,9 +189,11 @@ def alarms(tender, bid):
             rest = rest[:s] + " " + rest[e:]
         for short, full in alias.items():
             if full == bidder: continue
-            if re.search(r"(?:业绩|合同)[^。；\n]{0,40}" + re.escape(short), rest) or \
+            _neg = re.search(r"(?:未由|并非|不是|未由)" + re.escape(short) + r"(?:签署|签订)", rest) or \
+                   re.search(r"(?:甲方|客户|业主)(?:为|是)" + re.escape(short), rest)
+            if not _neg and (re.search(r"(?:业绩|合同)[^。；\n]{0,40}" + re.escape(short), rest) or \
                re.search(re.escape(short) + r"[^。；\n]{0,20}(?:签署|签订)", rest) or \
-               re.search(r"签署主体[^。；\n]{0,12}" + re.escape(short), rest):
+               re.search(r"签署主体[^。；\n]{0,12}" + re.escape(short), rest)):
                 out.append(f"ALIAS 简称法人不符: 业绩合同方简称「{short}」={full} ≠ 投标人{bidder}")
 
     # --- date chain cert ---
@@ -177,9 +203,13 @@ def alarms(tender, bid):
     if m: dl = mkdate(m)
     if dl:
         expiry = None; how = ""
-        m = re.search(r"(?:有效期届满|届满日|有效截止|到期日|失效日期|有效期至)[^。；\n]{0,12}?" + DATE, bid)
-        if m:
-            expiry = mkdate(m); how = f"证书届满{expiry}"
+        expiries = []
+        for m in re.finditer(r"(?:有效期届满|届满日|有效截止|到期日|失效日期|有效期至)[^。；\n]{0,12}?" + DATE, bid):
+            d = mkdate(m)
+            if d and d not in expiries: expiries.append(d)
+        for d in expiries:  # round25: every cert checked, none masks another
+            if d < dl: out.append(f"DATE 证书届满早于截止: 证书届满{d} < 投标截止{dl}")
+        if expiries: expiry = min(expiries); how = f"证书届满{expiry}"
         if not expiry:
             yrs = None
             m = re.search(r"有效期(?:限)?(?:为|：|:)?\s*(\d+)\s*年", bid) or \
@@ -189,11 +219,15 @@ def alarms(tender, bid):
             m = re.search(r"(?:颁发|签发|发证|颁证|生效)(?:日期|日)?(?:为|：|:)?[^。；\n]{0,8}?" + DATE, bid) or \
                 re.search(DATE + r"[^。；\n]{0,8}(?:颁发|签发|发证)", bid)
             if m: issue = mkdate(m)
+            if yrs and yrs > 200:
+                out.append(f"DATE 有效期年数异常不可核: {yrs}年"); yrs = None
             if yrs and issue:
                 try: expiry = issue.replace(year=issue.year + yrs) - datetime.timedelta(days=1)
-                except ValueError: expiry = issue.replace(year=issue.year + yrs, day=28) - datetime.timedelta(days=1)
+                except ValueError:
+                    try: expiry = issue.replace(year=issue.year + yrs, day=28) - datetime.timedelta(days=1)
+                    except ValueError: expiry = None; out.append("DATE 届满推导溢出不可核")
                 how = f"颁发{issue}+{yrs}年届满{expiry}"
-        if expiry and expiry < dl:
+        if expiry and expiry < dl and not expiries:
             out.append(f"DATE 证书届满早于截止: {how} < 投标截止{dl}")
     return out
 

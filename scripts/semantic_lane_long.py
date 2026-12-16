@@ -29,7 +29,7 @@ audited claim, not an assumption). Pool 429/503 propagates as a
 hard stop (partial flips already applied stay applied and are
 annotated; the caller reports rate_limit_stop).
 """
-import json, os, re, sys
+import datetime, json, os, re, sys
 SKILL_SCRIPTS = os.path.expanduser(
     "~/workspace/custom-skills/bid-review-agent/scripts")
 sys.path.insert(0, SKILL_SCRIPTS)
@@ -382,6 +382,243 @@ def counter_evidence(clause_text, units, support_texts, topk=2):
     return out[:topk]
 
 
+# ------------------------------------------------------------------
+# Round25 A flip guards: certificate validity (tri-state) and
+# addendum override (typed compare). Astra design review: keyword
+# presence is not proof; only PASS allows a flip to 响应, UNKNOWN /
+# FAIL keep the original alarm (never rewrite to 未响应).
+# ------------------------------------------------------------------
+_DATE_RE = re.compile(
+    r"(?<!\d)(20\d{2})\s*[年./-]\s*(\d{1,2})\s*[月./-]\s*"
+    r"(\d{1,2})\s*日?(?!\d)")
+_VALIDITY_CLAUSE = re.compile(
+    r"投标有效期|"
+    r"(证书|资质|许可证|执照|有效期|有效期限).{0,30}"
+    r"(有效|截止|届满|覆盖|天|日)|"
+    r"(有效|截止|届满).{0,30}(证书|资质|许可证|执照|有效期)")
+_RISK_CUE = re.compile(
+    r"撤销|吊销|注销|暂停使用|作废|失效|不再有效|样例|示例|模板|"
+    r"拟.{0,8}(续期|延期|办理)|申请中|办理中|待审批|届满前办理")
+
+
+def _parse_dates(text):
+    out = []
+    for m in _DATE_RE.finditer(text or ""):
+        try:
+            out.append(datetime.date(int(m.group(1)), int(m.group(2)),
+                                     int(m.group(3))))
+        except ValueError:
+            continue
+    return out
+
+
+def _required_deadline(clause_text, tender):
+    found = []
+    for src in (clause_text, tender or ""):
+        for pat in (r"投标截止(?:日|日期|时间)?[^。；]{0,20}?"
+                    r"(20\d{2}\s*[年./-]\s*\d{1,2}\s*[月./-]\s*"
+                    r"\d{1,2}\s*日?)",
+                    r"(20\d{2}\s*[年./-]\s*\d{1,2}\s*[月./-]\s*"
+                    r"\d{1,2}\s*日?)[^。；]{0,12}投标截止"):
+            m = re.search(pat, src or "")
+            if m:
+                found += _parse_dates(m.group(1))
+        if found:
+            break
+    # explicit coverage-until in clause: latest required date wins
+    for m in re.finditer(r"(?:覆盖至|保持有效至|须有效至)"
+                         r"\s*(20\d{2}[^，。；]{0,14})",
+                         clause_text or ""):
+        found += _parse_dates(m.group(1))
+    return max(found) if found else None
+
+
+def _risk_hit(ev):
+    scrubbed = re.sub(
+        r"未被(?:撤销|吊销|注销|作废)|未(?:撤销|吊销|注销|作废|失效)|"
+        r"无(?:撤销|失效)|不存在失效情形|未被暂停", "", ev or "")
+    return _RISK_CUE.search(scrubbed)
+
+
+def validity_guard(clause_text, evidence, reason, tender=""):
+    """Tri-state (state, why); PASS/FAIL/UNKNOWN/NA. Evidence only:
+    reason is model explanation, never proof (Astra code P0-2)."""
+    if not _VALIDITY_CLAUSE.search(clause_text or ""):
+        return "NA", ""
+    ev = evidence or ""
+    risk = _risk_hit(ev)
+    if risk:
+        return "FAIL", "有效性风险词:%s" % risk.group(0)
+    m = re.search(r"有效期[^。；]{0,16}?(?:不少于|不低于|至少|>=|≥)?\s*"
+                  r"(\d{1,6})\s*(天|日)", clause_text)
+    if m and not re.search(r"证书|许可证|执照|资质", clause_text):
+        need = int(m.group(1))
+        got = [int(x) for x in re.findall(
+            r"有效期[^。；]{0,20}?(\d{1,6})\s*(?:天|日)", ev)]
+        got += [int(x) for x in re.findall(
+            r"(\d{1,6})\s*(?:天|日)内保持投标有效", ev)]
+        if not got:
+            return "UNKNOWN", "有效期天数无证据"
+        if len(set(got)) > 1 and min(got) < need <= max(got):
+            return "UNKNOWN", "有效期天数证据冲突%s" % got
+        return ("PASS", "有效期天数%d>=%d" % (min(got), need)) \
+            if min(got) >= need else \
+            ("FAIL", "有效期天数%d<%d" % (min(got), need))
+    deadline = _required_deadline(clause_text, tender)
+    # start/effective date must not be after deadline
+    start = None
+    m = re.search(r"(?:自|从|颁发日期为|颁发日|生效日期为|生效日)"
+                  r"\s*(20\d{2}[^，。；]{0,14})", ev)
+    if m:
+        ds = _parse_dates(m.group(1))
+        if ds:
+            start = ds[0]
+    if start is not None and deadline is not None and start > deadline:
+        return "FAIL", "生效/颁发%s晚于截止%s" % (start, deadline)
+    expiry = None
+    for pat in (r"有效期(?:限)?至\s*(20\d{2}[^，。；]{0,14})",
+                r"有效至\s*(20\d{2}[^，。；]{0,14})",
+                r"届满(?:日|日期)?(?:为|：|:)?\s*(20\d{2}[^，。；]{0,14})",
+                r"有效截止(?:日|日期)?(?:为|：|:)?\s*"
+                r"(20\d{2}[^，。；]{0,14})"):
+        m = re.search(pat, ev)
+        if m:
+            ds = _parse_dates(m.group(1))
+            if ds:
+                expiry = ds[0]
+                break
+    if expiry is not None:
+        if deadline is None:
+            return "UNKNOWN", "有届满日%s但要求基准日不明" % expiry
+        return ("PASS", "届满%s>=截止%s" % (expiry, deadline)) \
+            if expiry >= deadline else \
+            ("FAIL", "届满%s<截止%s" % (expiry, deadline))
+    dur = re.search(r"有效期(?:限)?(?:为)?\s*"
+                    r"([零一二两三四五六七八九十\d]{1,6})\s*(年|个月|月)",
+                    ev)
+    if start is not None and dur:
+        tok = dur.group(1)
+        n = int(tok) if tok.isdigit() else cn_to_num(tok)
+        if not n or n > (50 if dur.group(2) == "年" else 600):
+            return "UNKNOWN", "期限不可解释:%s%s" % (tok, dur.group(2))
+        try:
+            if dur.group(2) == "年":
+                try:
+                    anniv = start.replace(year=start.year + n)
+                except ValueError:
+                    anniv = start.replace(year=start.year + n, day=28)
+            else:
+                y = start.year + (start.month - 1 + n) // 12
+                mo = (start.month - 1 + n) % 12 + 1
+                day = min(start.day, [31, 29 if y % 4 == 0 and
+                          (y % 100 or y % 400 == 0) else 28, 31, 30,
+                          31, 30, 31, 31, 30, 31, 30, 31][mo - 1])
+                anniv = start.replace(year=y, month=mo, day=day)
+        except (ValueError, OverflowError):
+            return "UNKNOWN", "期限推导越界"
+        expiry = anniv - datetime.timedelta(days=1)
+        if deadline is None:
+            return "UNKNOWN", "可推导届满%s但基准日不明" % expiry
+        return ("PASS", "起算推导届满%s>=截止%s"
+                % (expiry, deadline)) if expiry >= deadline else \
+            ("FAIL", "起算推导届满%s<截止%s" % (expiry, deadline))
+    if re.search(r"长期有效|永久有效|无有效期限制", ev):
+        return "PASS", "长期有效且无风险词"
+    return "UNKNOWN", "仅颁发日/无期限推导证据"
+
+
+_ADDENDUM_CHANGE = re.compile(
+    r"(?:改为|调整为|变更为|更正为|修改为|调至|提高至|降低至|"
+    r"延长至|缩短至|增至|减至)\s*(\d+(?:\.\d+)?)\s*"
+    r"(小时|分钟|天|日|年|个月|月|人|名|课时|次|份|组|台|套|%|％|万元|元)")
+_LE_DIRECTION = re.compile(r"时限|工期|天内|小时内|不超过|不高于|"
+                           r"至多|上限|限价")
+_GE_DIRECTION = re.compile(r"不少于|不低于|至少|不得少于|不低于")
+_UNIT_NORM = {"分钟": ("小时", 1 / 60), "小时": ("小时", 1),
+              "元": ("万元", 1 / 10000), "万元": ("万元", 1),
+              "名": ("人", 1), "人": ("人", 1),
+              "日": ("天", 1), "天": ("天", 1)}
+
+
+def addendum_guard(clause_text, evidence, tender=""):
+    """(blocked, why): addendum changed same obligation's numeric
+    requirement and evidence violates it (typed compare, unit
+    normalization, explicit direction wins, last addendum wins,
+    negated changes ignored). Satisfying changed value never
+    blocks; incompatible unit / low overlap never blocks."""
+    if not tender:
+        return False, "无招标全文,补遗反证未检索(≠无反证)"
+    sents = []
+    for vol, body, _s in base.split_volumes(tender):
+        is_add = bool(re.search(r"补遗|澄清|答疑|更正", vol or ""))
+        for sent in re.split(r"(?<=[。；\n])", body):
+            if is_add or re.search(r"补遗|澄清公告|答疑", sent):
+                sents.append(sent.strip())
+    if not sents:
+        return False, "未检索到补遗句(≠无补遗)"
+
+    def norm_num(v, u):
+        u = u.replace("％", "%")
+        base_u, factor = _UNIT_NORM.get(u, (u, 1))
+        return v * factor, base_u
+    ev_nums = [norm_num(float(v), u) for v, u in re.findall(
+        r"(?<![\d.])(\d{1,12}(?:\.\d+)?)\s*"
+        r"(小时|分钟|天|日|年|个月|月|人|名|课时|"
+        r"次|份|组|台|套|%|％|万元|元)", evidence or "")]
+    if not ev_nums:
+        return False, ""
+    clause_bg = _content_bigrams(clause_text)
+    ev_bg = _content_bigrams(evidence or "")
+    changes = []  # (sent, value, unit) in document order
+    for sent in sents:
+        for m in _ADDENDUM_CHANGE.finditer(sent):
+            if re.search(r"不再|取消|撤回|不予|拟议|原拟",
+                         sent[max(0, m.start() - 24):m.start()]):
+                continue
+            overlap = len(clause_bg & _content_bigrams(sent))
+            ev_overlap = len(ev_bg & _content_bigrams(sent))
+            if overlap < 3 and ev_overlap < 3:
+                continue
+            val, unit = norm_num(float(m.group(1)), m.group(2))
+            changes.append((sent, val, unit))
+    # last addendum wins per unit among mutually-overlapping sents
+    kept = []
+    for sent, val, unit in changes:
+        kept = [(s2, v2, u2) for s2, v2, u2 in kept
+                if not (u2 == unit and len(
+                    _content_bigrams(s2) & _content_bigrams(sent)) >= 3)]
+        kept.append((sent, val, unit))
+    conflicts = []
+    for sent, new_val, unit in kept:
+        same_unit = [v for v, u in ev_nums if u == unit]
+        if not same_unit:
+            continue
+        ctx = sent + clause_text
+        if _GE_DIRECTION.search(ctx):
+            direction = "ge"
+        elif _LE_DIRECTION.search(ctx):
+            direction = "le"
+        elif re.search(r"质保|保修", ctx):
+            direction = "ge"
+        elif unit in ("小时", "天", "年", "个月", "月", "万元", "%"):
+            direction = "le"
+        else:
+            direction = "ge"
+        # evidence may carry other same-unit facts; block only when
+        # NO evidence value satisfies (all violate) -- a satisfying
+        # value for this obligation must not be overridden by an
+        # unrelated same-unit number (Astra code P1-10)
+        if direction == "le" and all(v > new_val for v in same_unit):
+            conflicts.append("补遗改<=%g%s,证据值%s违规" % (
+                new_val, unit, same_unit))
+        elif direction == "ge" and all(v < new_val for v in same_unit):
+            conflicts.append("补遗改>=%g%s,证据值%s违规" % (
+                new_val, unit, same_unit))
+    if conflicts:
+        return True, "；".join(conflicts[:2])
+    return False, ""
+
+
 def _deep_prompt(batch):
     """batch: [(clause, candidates, counter)]. Neutral wording: the
     model is not told the first verdict. Withdrawal gate (Astra
@@ -403,7 +640,10 @@ def _deep_prompt(batch):
              "百分之/%）本身不判负，但数值相同不等于响应——对象、"
              "方向、起算点任一不同即不得判响应。目录/材料清单只能"
              "证明声称提供该材料，条款要求材料内容/有效性/签章时"
-             "仅有目录不得判响应。evidence 逐段对应每个子项。"]
+             "仅有目录不得判响应。证书/有效期条款：只有颁发日期、"
+             "没有有效期至/届满推导/覆盖截止日证据，不得判响应。"
+             "补遗已改值的事项按补遗现行值判，承诺旧值判矛盾。"
+             "evidence 逐段对应每个子项。"]
     for clause, cands, counter in batch:
         parts.append("\n%s: %s" % (clause["id"], clause["text"]))
         # per-candidate cap so one long unit cannot eat the whole
@@ -424,9 +664,13 @@ def _deep_prompt(batch):
 
 
 def deep_recheck(findings, clauses, bid, call_pool=None,
-                 batch_size=DEEP_BATCH, log=lambda *a: None):
+                 batch_size=DEEP_BATCH, log=lambda *a: None,
+                 tender="", partial=True):
     """Re-check every 未响应/未找到证据 finding against deep-search
-    evidence. Mutates findings in place; returns (findings, stats).
+    evidence, plus (round25 A) 部分响应 findings with a concrete
+    structured gap and new strong evidence. Flips to 响应 require
+    verbatim evidence AND validity/addendum guards PASS.
+    Mutates findings in place; returns (findings, stats).
     call_pool(prompt, n_clauses=...) defaults to base._call_pool;
     PoolRateLimit propagates (hard stop, no retry)."""
     if call_pool is None:
@@ -439,18 +683,37 @@ def deep_recheck(findings, clauses, bid, call_pool=None,
     clause_of = {c["id"]: c for c in clauses}
     units = split_units(bid)
     bid_norm = base.norm(bid)
+    # round25 A: attach structured gap to every 部分响应 first
+    for f in findings:
+        if f.get("verdict") == "部分响应" and f.get("id") in clause_of:
+            f["gap_items"] = base.classify_gap(
+                f, clause_of[f["id"]]["text"])
     targets = [f for f in findings
                if f.get("verdict") in ("未响应", "未找到证据")
                and f.get("id") in clause_of]
+    partial_targets = []
+    if partial:
+        for f in findings:
+            if f.get("verdict") != "部分响应" \
+                    or f.get("id") not in clause_of:
+                continue
+            gaps = f.get("gap_items") or []
+            if any(g.get("specificity") == "specific" for g in gaps):
+                partial_targets.append(f)
     excluded = [f.get("id") for f in findings
                 if f.get("verdict") in ("未响应", "未找到证据")
                 and f.get("id") not in clause_of]
     stats = {"targets": len(targets), "excluded_no_clause": excluded,
+             "partial_targets": len(partial_targets),
+             "partial_strong_new": 0, "partial_flipped": 0,
+             "partial_updated": 0, "partial_kept": 0,
+             "guard_blocked": 0, "guard_blocked_ids": [],
              "strong": 0, "no_evidence": 0,
              "rejudged": 0, "rejudge_missing": 0,
              "flipped_to_response": 0,
              "updated_alarm": 0, "kept_original": 0, "calls": 0,
              "prompt_chars": 0, "complete": False, "by_grade": {}}
+    targets = targets + partial_targets
     pending = []
     for f in targets:
         clause = clause_of[f["id"]]
@@ -468,6 +731,19 @@ def deep_recheck(findings, clauses, bid, call_pool=None,
         g = stats["by_grade"].setdefault(
             grade, {"targets": 0, "strong": 0, "flipped": 0})
         g["targets"] += 1
+        if f.get("verdict") == "部分响应" and strong:
+            # partial recheck only on NEW evidence the first judge
+            # did not already anchor; re-judging the same excerpt
+            # just re-rolls the dice
+            ev_norm = base.norm(f.get("evidence") or "")
+            def _has_new(c):
+                cn = base.norm(c["text"])
+                rest = cn.replace(ev_norm, "") if ev_norm else cn
+                return len(rest) >= 8
+            strong = [c for c in strong if _has_new(c)]
+            f["deep_search"]["strong_new_candidates"] = len(strong)
+            if strong:
+                stats["partial_strong_new"] += 1
         if strong:
             stats["strong"] += 1
             g["strong"] += 1
@@ -525,8 +801,32 @@ def deep_recheck(findings, clauses, bid, call_pool=None,
                 f["deep_search"]["outcome"] = \
                     "rejudge_response_no_evidence_kept"
                 continue
+            if new["verdict"] == "响应":
+                # round25 A guards: validity tri-state + addendum
+                # typed compare; only PASS / not-blocked may flip
+                vstate, vwhy = validity_guard(
+                    clause["text"], kept_ev, new.get("reason") or "",
+                    tender)
+                blocked, awhy = addendum_guard(
+                    clause["text"], kept_ev, tender)
+                f["deep_search"]["validity_guard"] = [vstate, vwhy]
+                f["deep_search"]["addendum_guard"] = [blocked, awhy]
+                if vstate in ("FAIL", "UNKNOWN") or blocked:
+                    stats["kept_original"] += 1
+                    stats["guard_blocked"] += 1
+                    stats["guard_blocked_ids"].append(f["id"])
+                    f["deep_search"]["outcome"] = \
+                        "guard_blocked_kept_original"
+                    f["deep_search"]["guard_why"] = \
+                        vwhy if vstate in ("FAIL", "UNKNOWN") else awhy
+                    continue
+            was_partial = f["verdict"] == "部分响应"
             f["verdict_before_deep"] = f["verdict"]
             f["verdict"] = new["verdict"]
+            if was_partial and new["verdict"] == "响应":
+                stats["partial_flipped"] += 1
+            elif was_partial:
+                stats["partial_updated"] += 1
             f["evidence"] = kept_ev or new.get("evidence") or ""
             f["evidence_valid"] = n_kept > 0
             f["evidence_segments"] = n_kept
@@ -654,9 +954,9 @@ base.judge_batch_chunked = judge_batch_chunked_long
 # Round24: 未响应/未找到证据 must pass deep-search recheck before
 # standing (hook consumed by semantic_lane.main after its guard
 # loop; --no-deep-recheck opts out explicitly).
-base.DEEP_RECHECK_HOOK = lambda findings, clauses, bid: deep_recheck(
-    findings, clauses, bid,
-    log=lambda m: print(m, file=sys.stderr))
+base.DEEP_RECHECK_HOOK = lambda findings, clauses, bid, tender="": \
+    deep_recheck(findings, clauses, bid, tender=tender,
+                 log=lambda m: print(m, file=sys.stderr))
 
 if __name__ == "__main__":
     sys.exit(base.main())
