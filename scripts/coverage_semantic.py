@@ -105,7 +105,7 @@ def _categories(h):
 
 def guard_keep(h):
     """Deterministic never-downgrade guard, model verdict aside."""
-    text = h.get("text", "")
+    text = h.get("text", "") if isinstance(h.get("text", ""), str) else "" 
     # round21 contract-execution shapes (shared table in
     # check_coverage, summary declarations cannot clear them either):
     # checked FIRST, before the pointer/negation narrow exception, so
@@ -162,6 +162,11 @@ def guard_keep(h):
         r"|(须|应|必须)(提供|提交|附|出具)[^。；]{0,20}"
         r"(营业执照|授权书|身份证|社保|合同|发票)"
         r"|(须|应|必须)[^。；]{0,12}(签字|盖章|加盖公章)"
+        # round28 D: 须具有有效许可证 is a qualification duty; a
+        # pointer/negation segment must not exempt it.
+        r"|(须|应|必须|应当)[^。；]{0,16}(具有|持有|取得|具备)"
+        r"[^。；]{0,24}(许可证|资质|资格|证书|执照)"
+        r"|具有有效[^。；]{0,20}(许可证|资质|资格证书|执照)"
         # round22 R22-02: submission hard shapes are substantive --
         # a pointer/negation segment must not exempt a later
         # 逾期不予受理/解密/投标有效期 segment on the same line
@@ -176,9 +181,9 @@ def guard_keep(h):
     _negation = re.search(
         r"不作为[^。；]{0,12}(无效|废标)|不导致[^。；]{0,8}无效"
         r"|不得认定[^。；]{0,10}重大偏|不构成[^。；]{0,8}(无效|废标)", text)
+    _ctx = lambda k: h.get(k) if isinstance(h.get(k), str) else ""
     _ctx_sub = _substantive_re.search(
-                         (h.get("context_prev") or "") + "；" +
-                         (h.get("context_next") or ""))
+                         _ctx("context_prev") + "；" + _ctx("context_next"))
     if (_pointer or _negation) and (_substantive or _ctx_sub):
         return True  # round24 C06: substantive duty on/around pointer line
     if (_pointer or _negation) and len(text.strip()) > 8:
@@ -289,7 +294,7 @@ def guard_keep(h):
                  r"[^。；]{0,40}(合同|施工|服务|质量|安全|协调|管理|费用"
                  r"|损失|责任|义务|要求|参观|噪音)", text):
         return True
-    ctx = ((h.get("context_prev") or "") + "|" + (h.get("context_next") or ""))  # round26 Astra F3: null ctx crashed guard
+    ctx = (_ctx("context_prev") + "|" + _ctx("context_next"))  # round26/28: non-str ctx crashed guard
     for cat in _categories(h):
         if sk._downgrade_guard(cat, h.get("keyword", ""), sk._norm(text),
                                sk._norm(ctx)):
@@ -360,13 +365,14 @@ def adjudicate_batch(hits, model=None, system=None):
             r = {"id": r["id"], "label": "真命中", "type": "真命中",
                  "reason": "判定结构不合法，按真命中保留",
                  "_protocol_invalid": True}
+        # round28 D: whitelist must keep _protocol_invalid or the
+        # anomaly count/exit code silently reads clean.
         r = {k: r[k] for k in ("id", "label", "type", "reason",
-                               "element") if k in r}
+                               "element", "_protocol_invalid") if k in r}
         prev = out.get(r["id"])
         if prev is None:
             out[r["id"]] = r
-        elif prev.get("label") != r.get("label") or \
-                prev.get("_protocol_invalid") or r.get("_protocol_invalid"):
+        elif True:  # round28 D: any duplicate id = protocol anomaly
             out[r["id"]] = {"id": r["id"], "label": "真命中",
                             "type": "真命中",
                             "reason": "重复判定冲突，按真命中保留",
@@ -527,6 +533,10 @@ def main():
                 or not h["categories"] \
                 or not all(isinstance(c, str) and c for c in h["categories"]) \
                 or not isinstance(h.get("text", ""), str) \
+                or not (h.get("downgraded_from") is None or (
+                    isinstance(h.get("downgraded_from"), list) and all(
+                        isinstance(c, str)
+                        for c in h["downgraded_from"]))) \
                 or not all(h.get(k) is None
                            or isinstance(h.get(k), str)
                            for k in ("context_prev", "context_next")):
@@ -536,9 +546,8 @@ def main():
     targets = [h for h in hits
                if a.all or P0A & set(_categories(h))
                or _categories(h) == [SEMANTIC_CATEGORY]
-               or P0A & set(h.get("downgraded_from")
-                            if isinstance(h.get("downgraded_from"),
-                                          list) else [])]
+               or P0A & {c for c in (h.get("downgraded_from") or [])
+                         if isinstance(c, str)}]
     import check_coverage as cc
     if a.report:
         report = Path(a.report).read_text(encoding="utf-8",

@@ -1007,3 +1007,14 @@ F151 两问题仍未修复，整机不搬只借机制。round19 待借三项本�
   接入默认关闭，不进正式处置。
 - 未过门不接入：gap造题门v2（号池造题标签失效）、coverage
   中性提示词（误报仅-1.0pp真误丢超门）。
+
+## round28（v1.31.0）
+
+- 关系弱型转正：check_relations 默认 formal-weak，ADDENDUM/
+  ALIAS 报警正式处置（退出码2），TAX/SCOPE/DATE 带 [SHADOW]
+  前缀只报不计数；--shadow 全影子、--all-formal 全正式。
+  转正后仍须人工核原文，与语义车道同事实合并防双计。
+- 部分响应精确率宣称撤销：非富集新鲜复验保留精确率7.9%
+  跌破12%门，partial_triage advisory 仅提示清单分流，
+  保留集仍须人工归并，不得宣称精确率达标。
+- gap_claims/coverage结构化初判均未过门不接入（见CHANGELOG）。

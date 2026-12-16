@@ -80,7 +80,7 @@ _STOP_BIGRAMS = {
     "以及", "或者", "其中", "包括", "内容", "情况", "方式", "标准",
 }
 
-_CN_DIGITS = {"零": 0, "一": 1, "二": 2, "两": 2, "三": 3, "四": 4,
+_CN_DIGITS = {"零": 0, "〇": 0, "一": 1, "二": 2, "两": 2, "三": 3, "四": 4,
               "五": 5, "六": 6, "七": 7, "八": 8, "九": 9}
 _CN_UNITS = {"十": 10, "百": 100, "千": 1000, "万": 10000}
 
@@ -139,7 +139,7 @@ _NUM_UNIT_RE = re.compile(
     r"(\d+(?:\.\d+)?)\s*(%|％|万元|元|天|日|年|月|人|名|份|组|台|套|"
     r"平方米|㎡|米|公里|小时|分钟|次|个|项|册|页)?")
 _CN_NUM_UNIT_RE = re.compile(
-    r"([零一二两三四五六七八九十百千万]+)\s*"
+    r"([零〇一二两三四五六七八九十百千万]+)\s*"
     r"(%|％|万元|元|天|日|年|月|人|名|份|组|台|套|次|个|项|册|页)")
 
 
@@ -175,6 +175,11 @@ def numeric_variants(text):
             cn = num_to_cn(int(val))
             if cn:
                 forms.add(cn)
+            if len(str(int(val))) >= 3:
+                # round28 D: digit-reading form 二〇二六年 for years
+                forms.add("".join("零一二三四五六七八九"[int(d)]
+                                  for d in str(int(val))).replace(
+                                      "零", "〇"))
         # full-width digits
         forms.add(raw.translate(str.maketrans(
             "0123456789.", "０１２３４５６７８９．")))
@@ -245,7 +250,9 @@ def split_units(bid):
     for vol, body, _start in base.split_volumes(bid):
         for line in body.splitlines():
             line = line.strip()
-            if len(line) < 6:
+            # round28 D: short table rows (序号|有) are evidence too;
+            # length filter must not run before table detection.
+            if len(line) < 6 and "|" not in line and "\t" not in line:
                 continue
             is_table = ("|" in line or "\t" in line
                         or bool(re.search(r"清单第\d+项|第\d+项[:：]",
@@ -305,7 +312,7 @@ def deep_search(clause_text, bid=None, units=None, topk=3):
             # neighbours on both sides.
             if v[0].isdigit():
                 return re.search(r"(?<![\d.])" + re.escape(v) +
-                                 r"(?![\d])", u["text"]) is not None
+                                 r"(?![\d.])", u["text"]) is not None
             return v in u["text"]
         matched = sorted({v for v in sig_variants if _hit(v)},
                          key=len, reverse=True)
@@ -324,8 +331,13 @@ def deep_search(clause_text, bid=None, units=None, topk=3):
         score = overlap + 8 * min(len(matched_canon), 2) + 2 * syn_hits
         if u["kind"] in ("table", "attachment") and overlap >= 3:
             score += 2
+        # round28 D: a bare number (60) matching a different unit
+        # (60人 vs clause 60天) must not manufacture strong evidence;
+        # strong-by-number needs a unit/%/CN-bearing variant.
+        matched_unit = [v for v in matched
+                        if not re.fullmatch(r"[\d,.]+", v)]
         strong = bool(
-            (matched and overlap >= DEEP_STRONG_OVERLAP)
+            (matched_unit and overlap >= DEEP_STRONG_OVERLAP)
             or (overlap >= 10 and ratio >= DEEP_STRONG_RATIO)
             or (not sig_variants and overlap >= 8
                 and ratio >= 0.40))
@@ -377,7 +389,11 @@ def counter_evidence(clause_text, units, support_texts, topk=2):
         if overlap < 8 and not (
                 overlap >= 2 and re.search(r"偏离|为准|例外|除外", u["text"])):
             continue
-        unit_nums = {float(x) for x in _NUM_RE.findall(u["text"])}
+        # round28 D: compare canonical values on both sides. Bare
+        # _NUM_RE made 60万元 (canon 600000) look like a conflict and
+        # missed 九十日 entirely. numeric_variants covers 万元/CN/% .
+        unit_nums = {c for c in numeric_variants(u["text"]).values()
+                     if c >= 5}
         diff_num = bool(clause_canons and unit_nums
                         and not (unit_nums & clause_canons)
                         and any(n >= 5 for n in unit_nums))
@@ -457,12 +473,20 @@ def validity_guard(clause_text, evidence, reason, tender=""):
     risk = _risk_hit(ev)
     if risk:
         return "FAIL", "有效性风险词:%s" % risk.group(0)
-    m = re.search(r"有效期[^。；]{0,16}?(?:不少于|不低于|至少|>=|≥)?\s*"
-                  r"(\d{1,6})\s*(天|日)", clause_text)
+    # round28 D (P0): calendar dates must not parse as durations.
+    # 有效期至2025年01月01日 vs evidence 至2024年12月31日 used to
+    # PASS as 天数31>=1, clearing an expired-validity redline.
+    # A duration needs a comparator/为/保持 context and must not be
+    # the 日 of a 年月日 date (negative lookbehind for 月).
+    m = re.search(r"有效期[^。；]{0,16}?(?:不得少于|不得低于|不少于|不低于|至少|>=|≥|为)"
+                  r"\s*(?<!月)(\d{1,6})\s*(天|日)(?!内)", clause_text)
     if m and not re.search(r"证书|许可证|执照|资质", clause_text):
         need = int(m.group(1))
         got = [int(x) for x in re.findall(
-            r"有效期[^。；]{0,20}?(\d{1,6})\s*(?:天|日)", ev)]
+            r"有效期[^。；]{0,20}?(?:不少于|不低于|至少|为)?\s*"
+            r"(?<!月)(\d{1,6})\s*(?:天|日)(?!内)", ev)
+            if not re.search(r"\d{4}\s*年\s*\d{1,2}\s*月\s*"
+                             + x + r"\s*日", ev)]
         got += [int(x) for x in re.findall(
             r"(\d{1,6})\s*(?:天|日)内保持投标有效", ev)]
         if not got:
@@ -514,7 +538,11 @@ def validity_guard(clause_text, evidence, reason, tender=""):
                 try:
                     anniv = start.replace(year=start.year + n)
                 except ValueError:
-                    anniv = start.replace(year=start.year + n, day=28)
+                    # round28 D: Feb29 + n years: anniversary is Mar1
+                    # in non-leap years, so expiry (anniv-1) = Feb28,
+                    # not Feb27.
+                    anniv = start.replace(year=start.year + n,
+                                          month=3, day=1)
             else:
                 y = start.year + (start.month - 1 + n) // 12
                 mo = (start.month - 1 + n) % 12 + 1
@@ -610,10 +638,19 @@ def addendum_guard(clause_text, evidence, tender=""):
         same_unit = [v for v, u in ev_nums if u == unit]
         if not same_unit:
             continue
-        ctx = sent + clause_text
-        if _GE_DIRECTION.search(ctx):
+        # round28 D: direction from the obligation segment bound to
+        # this change (sent + clause segment sharing its terms), not
+        # the whole clause -- another duty's 不少于 must not flip a
+        # 不超过 obligation to ge.
+        _segs_c = [x for x in re.split(r"[；;。\n]", clause_text)
+                   if x.strip()]
+        _sb = _content_bigrams(sent)
+        _bound_c = [x for x in _segs_c
+                    if len(_sb & _content_bigrams(x)) >= 2]
+        ctx = sent + "；".join(_bound_c)
+        if _GE_DIRECTION.search(ctx) and not _LE_DIRECTION.search(ctx):
             direction = "ge"
-        elif _LE_DIRECTION.search(ctx):
+        elif _LE_DIRECTION.search(ctx) and not _GE_DIRECTION.search(ctx):
             direction = "le"
         elif re.search(r"质保|保修", ctx):
             direction = "ge"
@@ -772,6 +809,8 @@ def deep_recheck(findings, clauses, bid, call_pool=None,
             pending.append((f, clause, strong, counter))
         else:
             stats["no_evidence"] += 1
+            if f["verdict"] == "部分响应":
+                stats["partial_kept"] += 1
             f["deep_search"]["outcome"] = "no_strong_evidence_kept"
     # dynamic batching: split until prompt <19000 chars (explicit
     # check, not assert; Astra F20). PoolRateLimit propagates with
@@ -807,16 +846,21 @@ def deep_recheck(findings, clauses, bid, call_pool=None,
             if not new or new.get("verdict") not in (
                     "响应", "部分响应", "矛盾"):
                 stats["kept_original"] += 1
+                if f["verdict"] == "部分响应":
+                    stats["partial_kept"] += 1
                 f["deep_search"]["outcome"] = "rejudge_kept_original"
                 continue
             kept_ev, n_kept, _dropped = base.validate_evidence(
                 new.get("evidence") or "", bid_norm)
-            if new["verdict"] == "响应" and not n_kept:
-                # A flip to 响应 without verbatim evidence is not a
-                # flip (same guard as the main lane).
+            if not n_kept:
+                # round28 D: ANY verdict change （响应/部分响应/矛盾）
+                # needs verbatim evidence; fabricated evidence must
+                # not downgrade 未响应 to 部分响应.
                 stats["kept_original"] += 1
+                if f["verdict"] == "部分响应":
+                    stats["partial_kept"] += 1
                 f["deep_search"]["outcome"] = \
-                    "rejudge_response_no_evidence_kept"
+                    "rejudge_no_evidence_kept"
                 continue
             if new["verdict"] == "响应":
                 # round25 A guards: validity tri-state + addendum
@@ -830,6 +874,8 @@ def deep_recheck(findings, clauses, bid, call_pool=None,
                 f["deep_search"]["addendum_guard"] = [blocked, awhy]
                 if vstate in ("FAIL", "UNKNOWN") or blocked:
                     stats["kept_original"] += 1
+                    if f["verdict"] == "部分响应":
+                        stats["partial_kept"] += 1
                     stats["guard_blocked"] += 1
                     stats["guard_blocked_ids"].append(f["id"])
                     f["deep_search"]["outcome"] = \
@@ -961,13 +1007,22 @@ def judge_batch_chunked_long(tender, bid, clauses, chunk_chars=CHUNK_CHARS,
         _merged = _merge_raws(_raws)
         return (json.dumps(_merged, ensure_ascii=False), _secs,
                 _rmaps, _pcs[0], '+'.join(str(x) for x in _shapes))
-    if len(prompt) > 19500:
+    _truncated = len(prompt) > 19500
+    if _truncated:
         # round27: 保头保尾(协议尾部在末尾), 中段截断并明示
         prompt = (prompt[:12000] + "\n[超长内容中段已截断，须人工复核未入模部分]\n"
                   + prompt[-7000:])
     raw, sec, shape = base._call_pool(
         prompt, n_clauses=len(clauses),
         batch_token_ceiling=batch_token_ceiling)
+    # round28 D: single-clause omitted chunks / mid truncation must
+    # be explicit incomplete in audit/summary, never a clean verdict.
+    if _omitted or _truncated:
+        shape = dict(shape) if isinstance(shape, dict) else {}
+        shape["incomplete"] = True
+        shape["incomplete_reason"] = (
+            "omitted_chunks:%s" % ",".join(_omitted) if _omitted
+            else "prompt_truncated")
     return raw, sec, rmap, len(prompt), shape
 
 

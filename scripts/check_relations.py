@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Candidate v5 (round27 C shadow): round26 weak forms rebased onto current
+"""Round28 C: addendum/alias弱型默认正式处置, tax/scope/date维持shadow。Candidate v5 (round27 C shadow): round26 weak forms rebased onto current
 skill check_relations (v1.29.0, round25 fixes preserved: CN-numeral values,
 addendum chain final-wins + coexist alarm, multi-addendum merge, scope object
 filter, alias later-wins + negation guard, per-cert expiry, bidder name keeps
@@ -91,10 +91,28 @@ def alarms(tender, bid):
         seg = tender[max(0, m.start()-20):m.end()+20]
         if "含税" in seg:
             cap = num(m.group(1)) * (1 if m.group(2) == "万元" else 1e-4); break
-    rate = None
-    m = re.search(r"(?:增值税)?税率[^%\d]{0,8}(\d+(?:\.\d+)?)\s*%", bid) or \
-        re.search(r"(?:增值税)?税率[^%\d]{0,8}(\d+(?:\.\d+)?)\s*%", tender)
-    if m: rate = float(m.group(1))
+    # round28 D: first-rate-wins let an unrelated 6% mask the
+    # applicable 13%. Prefer a rate bound to 投标/报价/适用 context;
+    # distinct unbound rates are explicit 待核, never silent first.
+    rate = None; rate_ambiguous = []
+    _rates = [(float(m.group(1)),
+               bid[max(0, m.start()-16):m.start()])
+              for m in re.finditer(
+                  r"(?:增值税)?税率[^%\d]{0,8}(\d+(?:\.\d+)?)\s*%", bid)]
+    if not _rates:
+        _rates = [(float(m.group(1)), "")
+                  for m in re.finditer(
+                      r"(?:增值税)?税率[^%\d]{0,8}(\d+(?:\.\d+)?)\s*%",
+                      tender)]
+    _bound = [v for v, ctx in _rates
+              if re.search(r"投标|报价|适用|本项目", ctx)]
+    _distinct = sorted({v for v, _ in _rates})
+    if len(set(_bound)) == 1:
+        rate = _bound[0]
+    elif len(_distinct) == 1:
+        rate = _distinct[0]
+    elif _distinct:
+        rate_ambiguous = _distinct
     if cap is not None:
         tax_alarm = None
         for m in re.finditer(r"(?:投标总价|总报价|报价总价|投标报价|报价合计|总价)[^。；\n]{0,25}?([\d,]+(?:\.\d+)?)\s*(万元|元)", bid):
@@ -113,6 +131,10 @@ def alarms(tender, bid):
                 tax_alarm = f"TAX 超限价: 含税总价{val}万元 > 含税限价{cap}万元"
                 break
         if tax_alarm: out.append(tax_alarm)
+        elif rate_ambiguous and re.search(
+                r"不含税[^。；\n]{0,20}(?:总价|总报价|报价)", bid):
+            out.append(f"TAX 税率不唯一待核: 检出税率{rate_ambiguous}%,"
+                       "无法绑定投标总报价适用税率,含税限价未核")
 
     # --- scope merge: partitioned counts vs merged requirement ---
     req = None; req_obj = ""
@@ -136,7 +158,7 @@ def alarms(tender, bid):
     if blocks: add = "\n".join(blocks)  # round25: all addenda, chain resolved below
     elif "补遗" in tender: add = tender[tender.index("补遗"):]
     main = tender.split("tender_addendum")[0]
-    corrections = []  # (item, old, new)
+    corrections = []  # (pos, item, old, new) round28 D: document order
     pair_pats = [
         r"(?:由|原值|原为|原定|从)\s*[“「]?" + VAL + r"[”」]?\s*(?:现)?(?:改为|更正为|调整为|变更为|调整至|更正至|修订为)\s*[“「]?" + VAL,
         r"(?:为|是)\s*[“「]?" + VAL + r"[”」]?\s*[，,]\s*现(?:将[^，。；\n]{0,10}?)?(?:调整为|更正为|改为|变更为)\s*[“「]?" + VAL,
@@ -149,7 +171,7 @@ def alarms(tender, bid):
             look = add[max(0, m.start()-80):m.start()]
             item = _item_from_look(look)
             if item and len(item) >= 2:
-                corrections.append((item, old, new))
+                corrections.append((m.start(), item, old, new))
     # round25 comma pass: 原值为(item)old，更正值为(item)new / 原值old，更正为new
     for m in re.finditer(r"原值(?:为)?\s*[“「]?([^\s,，。；、：:「」“”]{1,16})[”」]?\s*[，,]\s*更正值?(?:为)?\s*[“「]?([^\s,，。；、：:「」“”]{1,16})", add):
         raw_old, raw_new = m.group(1), m.group(2)
@@ -167,20 +189,24 @@ def alarms(tender, bid):
         if not item:
             item = _item_from_look(add[max(0, m.start()-80):m.start()])
         if item and len(item) >= 2:
-            corrections.append((item, old_v, new_v))
+            corrections.append((m.start(), item, old_v, new_v))
     # noun pass: item更正为new in addendum, old value in main (generic item scan)
     for m in re.finditer(r"([\u4e00-\u9fa5]{2,10}?)(?:更正为|调整为|变更为)\s*[“「]?" + VAL, add):
         item, new = m.group(1), _norm_val(m.group(2))
         item = re.sub(r"^(?:本次|本册|现|将|该事项|事项)+", "", item)
-        if not _val_ok(new) or any(c[0] == item for c in corrections): continue
+        if not _val_ok(new) or any(c[1] == item for c in corrections): continue
         om = re.search(re.escape(item) + r"[^。；\n]{0,16}?(\d+(?:\.\d+)?(?:年|小时|份|人|课时|日|天|套|次|个月)|每月\d+次|[高中低]级职称)", main)
         if om and _norm_val(om.group(1)) != new:
-            corrections.append((item, _norm_val(om.group(1)), new))
+            corrections.append((m.start(), item, _norm_val(om.group(1)), new))
     # round25: dedup by (item,old,new) only -- same pair on different
     # items are independent; same item chain: final new wins, any
     # superseded value in bid alarms; negated new mention != commit;
     # old+new coexisting = conflict, never auto-compliant.
-    dedup = list(dict.fromkeys(corrections))
+    # round28 D: chain order = document position, not regex-pass
+    # order (comma pass after pair pass inverted 2->3->4 chains).
+    corrections.sort(key=lambda c: c[0])
+    dedup = list(dict.fromkeys(
+        (item, old, new) for _pos, item, old, new in corrections))
     by_item = {}
     for item, old, new in dedup: by_item.setdefault(item, []).append((old, new))
     for item, chain in by_item.items():
@@ -284,7 +310,9 @@ def alarms(tender, bid):
         for d in expiries:  # round25: every cert checked, none masks another
             if d < dl: out.append(f"DATE 证书届满早于截止: 证书届满{d} < 投标截止{dl}")
         if expiries: expiry = min(expiries); how = f"证书届满{expiry}"
-        if not expiry:
+        # round28 D: an explicit expiry on cert A must not mask a
+        # derived expiry (issue+years) on cert B. Always derive.
+        if True:
             yrs = None
             m = re.search(r"有效期(?:限)?(?:为|：|:)?\s*(\d+)\s*年", bid) or \
                 re.search(r"有效期(?:限)?(?:为|：|:)?\s*(\d+)\s*年", tender)
@@ -301,18 +329,28 @@ def alarms(tender, bid):
                     try: expiry = issue.replace(year=issue.year + yrs, day=28) - datetime.timedelta(days=1)
                     except ValueError: expiry = None; out.append("DATE 届满推导溢出不可核")
                 how = f"颁发{issue}+{yrs}年届满{expiry}"
-        if expiry and expiry < dl and not expiries:
+        if expiry and expiry < dl and expiry not in expiries:
             out.append(f"DATE 证书届满早于截止: {how} < 投标截止{dl}")
     return out
 
-def main():
-    if len(sys.argv) != 3: print(__doc__); return 2
-    tender = open(sys.argv[1]).read(); bid = open(sys.argv[2]).read()
+FORMAL_PREFIXES = ("ADDENDUM", "ALIAS")  # round28: weak types promoted
+def main(argv=None):
+    argv = list(sys.argv[1:] if argv is None else argv)
+    mode = "formal-weak"
+    if "--shadow" in argv: mode = "shadow"; argv.remove("--shadow")
+    if "--all-formal" in argv: mode = "all-formal"; argv.remove("--all-formal")
+    if len(argv) != 2: print(__doc__); return 2
+    tender = open(argv[0]).read(); bid = open(argv[1]).read()
     if len(tender.strip()) < 50 or len(bid.strip()) < 50:
-        print("EMPTY_INPUT 未核", file=sys.stderr); return 2
+        print("输入过短/为空，未核"); return 2
     a = alarms(tender, bid)
-    for x in a: print(x)
-    print(f"关系车道报警 {len(a)} 条")
-    return 2 if a else 0
+    formal = []
+    for x in a:
+        is_formal = mode == "all-formal" or (mode == "formal-weak" and x.startswith(FORMAL_PREFIXES))
+        print(x if is_formal else f"[SHADOW] {x}")
+        if is_formal: formal.append(x)
+    print(f"关系车道报警 {len(a)} 条（正式处置 {len(formal)} 条，shadow {len(a)-len(formal)} 条）")
+    return 2 if formal else 0
 
-if __name__ == "__main__": sys.exit(main())
+if __name__ == "__main__":
+    sys.exit(main())

@@ -63,7 +63,29 @@ def classify_gap(finding, clause_text):
     """获取已有缺项，或从reason中确定性抽取缺项。"""
     existing = finding.get("gap_items")
     if existing:
-        return copy.deepcopy(existing)
+        # round28 D: never trust caller-supplied shape/axes. A string
+        # item crashed the batch; a forged content_types=["process"]
+        # on a 保证金 gap bypassed the redline hard guard. Normalize
+        # shape and union declared axes with axes recomputed from text
+        # (stricter wins).
+        out = []
+        items = existing if isinstance(existing, list) else [existing]
+        for item in items:
+            if isinstance(item, dict):
+                gap = copy.deepcopy(item)
+                gap["text"] = _text(gap.get("text", ""))
+            else:
+                gap = {"text": _text(item)}
+            declared = gap.get("content_types")
+            declared = [a for a in declared if isinstance(a, str)] \
+                if isinstance(declared, list) else []
+            recomputed = _axes(gap["text"])
+            merged = list(dict.fromkeys(declared + recomputed))
+            if set(merged) - {"vague"}:
+                merged = [a for a in merged if a != "vague"]
+            gap["content_types"] = merged or ["vague"]
+            out.append(gap)
+        return out
 
     grade = _text(finding.get("grade", ""))
     gaps = []
@@ -353,6 +375,13 @@ def triage_partial(finding, clause_text):
         )
     )
 
+    # round28 D: a clause carrying redline axes （保证金/无效/资格/★▲…)
+    # never routes advisory on a vague gap, whatever marker_count says.
+    # (specific-but-not-redline single-marker advisory is the round27
+    # gated design and stays.)
+    if "redline" in clause_axes:
+        hard_guards.append("条款含红线要素")
+
     if hard_guards:
         route = "retain"
         reasons = ["触发硬保护，不允许降级"]
@@ -443,10 +472,23 @@ def _merge_groups(retained):
             if not evidence_sets[i].intersection(evidence_sets[j]):
                 continue
 
-            if _jaccard(
+            jac = _jaccard(
                 retained[i].get("reason", ""),
                 retained[j].get("reason", ""),
-            ) < 0.5:
+            )
+            if jac < 0.5:
+                continue
+            # round28 D: same template evidence + similar reason can be
+            # different matters （设备维护 vs 设备运输）. Below near-identical
+            # reasons (jac<1.0), require a shared specific gap axis.
+            def _spec_axes(item):
+                axes = set()
+                for gap in item.get("gap_items") or []:
+                    if isinstance(gap, dict):
+                        axes.update(gap.get("content_types") or [])
+                return axes & {"numeric", "date", "material", "redline"}
+            if jac < 1.0 and not (
+                    _spec_axes(retained[i]) & _spec_axes(retained[j])):
                 continue
 
             uf.union(i, j, limit=12)
@@ -478,10 +520,17 @@ def _merge_groups(retained):
 
 def triage_all(findings, clauses):
     """批量分流、归并并统计。"""
-    clause_map = {
-        item["id"]: _text(item.get("text", ""))
-        for item in clauses
-    }
+    # round28 D: duplicate clause ids must not silently keep the last
+    # text (a redline clause overwritten by a vague one routed
+    # advisory). Concatenate so every version stays visible to guards.
+    clause_map = {}
+    for item in clauses:
+        if not isinstance(item, dict) or "id" not in item:
+            continue
+        text = _text(item.get("text", ""))
+        clause_map[item["id"]] = (
+            clause_map[item["id"]] + "；" + text
+            if item["id"] in clause_map else text)
 
     retained = []
     advisory = []

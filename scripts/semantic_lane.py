@@ -1876,7 +1876,7 @@ def collect_findings(clauses, plan, judge_one, max_calls=None,
             accepted, missing = [], batch
         else:
             if shape:
-                if shape.get("abort"):
+                if shape.get("abort") or shape.get("incomplete"):
                     shape_anomalies.append(shape)
                 lane_tokens_used += shape.get(
                     "completion_tokens_used", 0) or 0
@@ -2166,7 +2166,8 @@ def consolidate_alarms(findings, clauses):
         for _k in ("grade", "verdict"):
             if isinstance(f.get(_k), str):
                 f[_k] = _ud.normalize("NFKC", f[_k]).strip().strip("\u200b")
-        if f.get("grade") not in ("P0", "P1", "P2") and f.get("verdict") not in (None, "响应"):
+        # round28 D: illegal grade must not vanish behind verdict=响应
+        if f.get("grade") not in ("P0", "P1", "P2"):
             demoted.append({**f, "demote_bucket": "grade_verdict_conflict",
                             "clause_text": clause_of.get(f.get("id"), {}).get("text", "")})
             continue
@@ -2406,6 +2407,14 @@ def main():
         return 2
     if a.clauses:
         clauses = json.loads(open(a.clauses, encoding="utf-8").read())
+        if not isinstance(clauses, list) or any(
+                not isinstance(c, dict)
+                or not isinstance(c.get("id"), str)
+                or not isinstance(c.get("text", ""), str)
+                for c in clauses):
+            print("--clauses 结构不合法: 须为 [{id:str, text:str}] 数组",
+                  file=sys.stderr)
+            return 2
     else:
         clauses = derive_clauses(tender)
     if a.no_generic:
