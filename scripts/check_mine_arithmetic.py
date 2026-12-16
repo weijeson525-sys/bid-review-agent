@@ -42,7 +42,11 @@ from datetime import date, timedelta
 
 
 def d(s):
-    return date.fromisoformat(str(s)[:10])
+    # round31 D: strict full match; "2027-13-45junk" must not parse
+    t = str(s).strip()
+    if not re.fullmatch(r"\d{4}-\d{2}-\d{2}", t):
+        raise ValueError(f"bad date: {s!r}")
+    return date.fromisoformat(t)
 
 
 def add_months(dt, months):
@@ -60,7 +64,7 @@ def num_variants(n):
         out.add(f"{n:,.2f}".rstrip("0").rstrip("."))
         out.add(f"{n:,.0f}" if float(n) == int(n) else f"{n:.2f}")
         if abs(n) >= 10000 and float(n) % 10000 == 0:
-            out.add(str(int(n) // 10000))
+            out.add(str(int(n) // 10000) + "万")  # unit required
     return {x for x in out if x}
 
 
@@ -71,7 +75,15 @@ def date_variants(dt):
 
 
 def present(variants, text):
-    return any(v in text for v in variants)
+    # round31 D: numeric variants need digit boundaries (25 in 250)
+    for v in variants:
+        if re.search(r"\d", v):
+            if re.search(r"(?<![\d,.])" + re.escape(v) + r"(?![\d,.])",
+                         text):
+                return True
+        elif v in text:
+            return True
+    return False
 
 
 def recompute(chk):
@@ -170,7 +182,9 @@ def check_sample(name, tender, bid, mines):
         fails = []
         for field, doc in (("tender_basis", tender), ("bid_quote", bid)):
             q = m.get(field, "")
-            if q not in doc and re.sub(r"\s+", "", q) not in \
+            if not str(q).strip():
+                fails.append(f"{field}为空")
+            elif q not in doc and re.sub(r"\s+", "", q) not in \
                     re.sub(r"\s+", "", doc):
                 fails.append(f"{field}未逐字命中")
         chk = m.get("check")

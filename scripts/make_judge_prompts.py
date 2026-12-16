@@ -61,12 +61,23 @@ def exact_lines(doc, quote):
         start = doc.rfind("\n", 0, idx) + 1
         end = doc.find("\n", idx + len(quote))
         seg = doc[start:end if end >= 0 else len(doc)]
-        return [l.strip()[:400] for l in seg.splitlines() if l.strip()], True
+        # round31 D: window centred on the quote, not head-truncated
+        out = []
+        for l in seg.splitlines():
+            l = l.strip()
+            if not l:
+                continue
+            if len(l) > 400:
+                qi = l.find(quote.strip()[:40])
+                st = max(0, min(qi - 100, len(l) - 400)) if qi >= 0 else 0
+                l = l[st:st + 400]
+            out.append(l)
+        return out, True
     # whitespace-normalized retry
     norm_doc = re.sub(r"\s+", "", doc)
     norm_q = re.sub(r"\s+", "", quote)
     if norm_q and norm_q in norm_doc:
-        return [quote[:400]], True
+        return [quote[:400]], False  # normalised hit is not verbatim
     # quote may splice several original sentences: recall the exact
     # line of every fragment; exact iff every fragment is verbatim.
     frags = [f.strip() for f in re.split(r"[。；\n]", quote)
@@ -101,15 +112,27 @@ def exact_lines(doc, quote):
 
 def parse_json_loose(raw):
     raw = re.sub(r"^```(?:json)?\s*|\s*```$", "", raw.strip())
-    # pool偶发<escape>重复残块: 从最后一个{起逐个试完整对象
-    starts = [m.start() for m in re.finditer(r"\{", raw)]
-    for st in reversed(starts):
+    # round31 D: two complete top-level objects = ambiguous, never
+    # silently take the last (a corrected verdict must not be swapped)
+    dec = json.JSONDecoder()
+    objs, idx = [], 0
+    while idx < len(raw):
+        m = re.search(r"\{", raw[idx:])
+        if not m:
+            break
+        st = idx + m.start()
         try:
-            d = json.loads(raw[st:raw.rfind("}") + 1])
-            if isinstance(d, dict) and d:
-                return d
+            d, end = dec.raw_decode(raw[st:])
         except Exception:
+            idx = st + 1
             continue
+        if isinstance(d, dict) and d:
+            objs.append(d)
+        idx = st + max(end, 1)
+    if len(objs) > 1:
+        raise ValueError("ambiguous_dual_object")
+    if objs:
+        return objs[0]
     return json.loads(raw[raw.find("{"):raw.rfind("}") + 1])
 
 
@@ -124,6 +147,8 @@ def main():
     ap.add_argument("--fixed-valid")
     ap.add_argument("--batch", type=int, default=6)
     a = ap.parse_args()
+    if a.batch < 1:
+        ap.error("--batch must be >= 1")
 
     fixed = None
     if a.fixed_valid:

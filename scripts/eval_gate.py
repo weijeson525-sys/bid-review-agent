@@ -69,7 +69,8 @@ def probability(value):
 
 def identifier(value):
     """P0-1/P0-3：标识必须为非空字符串。"""
-    return isinstance(value, str) and bool(value.strip())
+    return isinstance(value, str) and bool(value.strip()) \
+        and value == value.strip()  # round31 D: "废标 " != "废标" escape
 
 
 def canonical(value):
@@ -232,6 +233,9 @@ def validate_preregistration(reg):
                 "检验范围错误")
         if rule["kind"] == "cost_ratio":
             require(rule["threshold"] <= 0.70, "降负担30%须成本比上界<=0.70")
+        if rule["kind"] in ("safety_H_N", "safety_H_B"):
+            require(rule["threshold"] < 1,
+                    "有害率门限=1无意义，拒绝登记")  # round31 D
         ids.append(rule["id"])
     require(len(ids) == len(set(ids)), "检验 ID 重复")
     primary = claim.get("primary_ids")
@@ -284,6 +288,11 @@ def parse_paired(data):
         source = data["mines"]
         require(isinstance(source, list) and bool(source), "mines 为空")
     else:
+        extra = set(data) - {"all", "bare", "enhanced", "clusters",
+                             "harmful_alert_rate", "harmful_alert_rate_b",
+                             "enriched", "burden", "flow", "guardrail"}
+        require(not extra,
+                "hit-ID格式不支持的字段(权重/分层请用mines): " + str(sorted(extra)))
         universe = _ids(data.get("all"), "all")
         bare = _ids(data.get("bare"), "bare")
         enhanced = _ids(data.get("enhanced"), "enhanced")
@@ -486,6 +495,8 @@ def paired_report(data, bootstrap_reps=10000):
             for label in sorted(labels, key=lambda x: (x is not None, x or ""))]
     alert_n = data.get("harmful_alert_rate", 0.05)
     alert_b = data.get("harmful_alert_rate_b", alert_n)
+    require(probability(alert_n) and probability(alert_b),
+            "有害告警线必须在[0,1]")  # round31 D: NaN/2/null must not pass
     breaches = []
     for name, limit in (("harmful_N", alert_n), ("harmful_B", alert_b)):
         rate = report[name]["rate"]
@@ -568,9 +579,12 @@ def truth_report(data, reg, flow, rows=()):
                     + record["id"])
     def _canon_model(m):
         m = str(m).strip().lower()
-        for suf in ("-alias", "-latest", "-default"):
-            if m.endswith(suf):
-                m = m[:-len(suf)]
+        changed = True
+        while changed:  # round31 D: m-alias-latest must fully strip
+            changed = False
+            for suf in ("-alias", "-latest", "-default"):
+                if m.endswith(suf):
+                    m = m[:-len(suf)]; changed = True
         return m
     same = _canon_model(truth["judge_model"]) in \
         {_canon_model(m) for m in truth["annotator_models"]}
@@ -815,10 +829,11 @@ def run_gate(document, anchor_sha256=None, require_anchor=False):
                                   "reason": "selected_samples_incomplete"})
         data = looks[look_id]
         st = metrics[look_id]["paired"]
+        _alert_n = data.get("harmful_alert_rate", 0.05)
         for name, key in (("harmful_N", "harmful_alert_rate"),
                           ("harmful_B", "harmful_alert_rate_b")):
-            if key in data:
-                limit = data[key]
+            if True:  # round31 D: missing key = default 0.05, not skip
+                limit = data.get(key, _alert_n)
                 require(probability(limit), "有害告警线越界")
                 rate = st[name]["rate"]
                 if rate is not None and rate > limit:

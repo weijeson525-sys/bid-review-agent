@@ -110,15 +110,20 @@ def main() -> int:
             flags.append(f"重复来源 {path}: 同一输入重复传入，已剔除不重复投票")
             continue
         seen_sources.add(src_key)
-        d = load(path)
+        try:
+            d = load(path)
+        except Exception as e:
+            flags.append(f"非法JSON {path}: {e} 已剔除不投票"); continue
         if not isinstance(d, dict) or not isinstance(d.get("findings"), list):
             flags.append(f"结构异常 {path}: findings 缺失或非列表，已剔除不投票")
             continue
         findings = d["findings"]
-        claimed = (d.get("summary") or {}).get("findings")
+        summ = d.get("summary")
+        claimed = summ.get("findings") if isinstance(summ, dict) else None
         if claimed is not None and claimed != len(findings):
             flags.append(f"计数不符 {path}: summary声称{claimed} "
-                         f"实际{len(findings)} (首行冻结嫌疑)")
+                         f"实际{len(findings)} (首行冻结嫌疑) 已隔离不投票")
+            continue  # round31 D: count-mismatched source quarantined
         seen = set()
         source_rows = {}
         for fd in findings:
@@ -131,7 +136,15 @@ def main() -> int:
                 continue
             key = (fd.get("id"), normalised_evidence_key(fd.get("evidence")))
             if key in seen:
-                flags.append(f"重复条目 {path} {fd.get('id')} 已去重")
+                # round31 D: same evidence, stricter verdict must win
+                prev = source_rows.get(fd.get("id"))
+                if prev is not None and \
+                        STRICT[fd["verdict"]] > STRICT[prev["verdict"]]:
+                    flags.append(f"同证据判定冲突 {path} {fd.get('id')}: "
+                                 f"取严={fd['verdict']}")
+                    source_rows[fd.get("id")] = fd
+                else:
+                    flags.append(f"重复条目 {path} {fd.get('id')} 已去重")
                 continue
             seen.add(key)
             # One vote per source per clause (audit H11): multiple

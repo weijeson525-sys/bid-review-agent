@@ -77,6 +77,16 @@ recorded in summary.shape_anomalies / batch_audit[].shape,
 SEPARATE from content verdicts: a shape abort never rewrites a
 verdict, already-accepted findings keep their verdicts, and
 unjudged clauses stay explicit in missing_detail.
+
+Round31 B P2 deferred two-stage (--p2-mode deferred, opt-in):
+stage 1 judges P0/P1 in full; stage 2 judges ALL P2 clauses in
+coarse low-cost batches (zero deferred-unjudged -- r30 formal
+priority mode left 300 P2 unjudged and P2 defect findings were
+filtered out of alarms, together 13/30 harmful flips). A P2
+defect finding escalates to P1 (alarm-eligible, original_grade
+retained) when keyword-triggered (p2_escalation); non-escalated
+P2 defects stay in the explicit noted/conflict bucket, never
+silently dropped. Default mode stays full.
 """
 import argparse
 import json
@@ -209,10 +219,13 @@ def prune_generic(tender, bid):
             # lone volunteered total cannot contradict itself, and
             # "cannot verify uniqueness" was a standing FP alarm.
             from decimal import Decimal as _Dec
-            totals = {_Dec(v) * (10000 if u == "万元" else 1)
+            _bid_n = bid.translate(str.maketrans(
+                "０１２３４５６７８９，", "0123456789,"))
+            totals = {_Dec(v.replace(",", "")) * (10000 if u == "万元" else 1)
                       for v, u in re.findall(
-                          r"总价[：:为是]?\s*(?:人民币)?\s*(\d+(?:\.\d+)?)\s*(万元|元)",
-                          bid)}
+                          r"总价(?:[（(][^）)]{0,8}[）)])?[：:为是]?\s*(?:人民币)?\s*"
+                          r"(\d[\d,]*(?:\.\d+)?)\s*(万元|元)",
+                          _bid_n)}
             if len(totals) < 2:
                 downgraded.append({"id": gid, "action": "downgrade",
                     "reason": "招标无报价/限价信号且标书仅一处总价，"
@@ -222,7 +235,12 @@ def prune_generic(tender, bid):
             # Name consistency needs >=2 stated bidder names (or a
             # project number) to contradict; an excerpt naming nobody
             # only manufactures 未找到证据.
-            names = set(re.findall(r"[\u4e00-\u9fff]{4,24}公司", bid))
+            names = set(re.findall(
+                r"[\u4e00-\u9fff]{4,24}(?:公司|集团|研究院|研究所|事务所|中心|大学|学院|医院|银行|厂)",
+                bid))
+            names |= set(re.findall(
+                r"(?:投标人|供应商|响应人)(?:名称)?[：:]\s*"
+                r"([\u4e00-\u9fffA-Za-z0-9]{4,30})", bid))
             if len(names) < 2 and not re.search(
                     r"项目编号|招标编号", tender + bid):
                 downgraded.append({"id": gid, "action": "downgrade",
@@ -247,7 +265,7 @@ def prune_generic(tender, bid):
                 skipped.append({"id": gid, "action": "skip",
                     "reason": "招标无合同章/合同商务信号且标书未自报合同商务条款"})
                 continue
-        elif gid in _GENERIC_PRUNE_RULES:
+        elif gid in _GENERIC_PRUNE_RULES and grade != "P2":
             sig, guard, action, reason, guard_action = \
                 _GENERIC_PRUNE_RULES[gid]
             if re.search(sig, tender):
@@ -296,7 +314,8 @@ def prune_generic(tender, bid):
         elif gid == "G08" and not re.search(r"投标有效期", tender):
             note = "招标未规定投标有效期：有效期缺失不判负，只核投标日期不晚于截止"
         elif gid == "G18" and not re.search(
-                r"(近|前|内)\s*\d+\s*(日|天|个月)|窗口|生成日期", tender):
+                r"(近|前|内|以内|之内)\s*(?:\d+|[一二三四五六七八九十两半]+)\s*"
+                r"(日|天|个月|月|年)|窗口|生成日期|半年内|有效期内", tender):
             note = "招标未规定证明生成时间窗口：截图日期新旧不判负"
         if note:
             narrowed.append({"id": gid, "action": "narrow", "reason": note})
@@ -309,7 +328,7 @@ def prune_generic(tender, bid):
 
 
 def generic_all():
-    """Unconditional 19 clauses (--generic-all, pre-spiral12 behaviour)."""
+    """Unconditional generic clauses (--generic-all)."""
     clauses = [{"id": i, "text": t,
                 "grade": _GENERIC_BASE_GRADE.get(i, "P1")}
                for i, t in GENERIC_CLAUSES]
@@ -325,11 +344,70 @@ REQ_HINT = re.compile(
     # and parameter thresholds （精度不低于±3%RH) carried no hint word
     # and were dropped before judging.
     r"正本|副本|电子版|不低于|不大于|精度|误差|分配|合计\s*\d|"
-    r"控制范围|逐岗|逐厅|分区|班次")
+    r"控制范围|逐岗|逐厅|分区|班次|"
+    # round31 A derive recall: obligation shapes carrying none of the
+    # hint words above (round30 not-contained 46: REQ gate 24).
+    # scoring caps / material-count scoring / no-double-counting
+    r"最高得\s*\d|最多得\s*\d|累计[^。；]{0,8}得\s*\d|不重复计分|"
+    r"每(?:提供|提交|项|份)[^。；]{0,20}得\s*\d|"
+    # SME / qualification numeric thresholds stated as definitions
+    r"(?:从业人员|从业人数|员工人数|营业收入|营业额|资产总额|注册资本)"
+    r"[^。；]{0,40}(?:为|属于|划为|认定为)(?:中型|小型|微型|大型)企业|"
+    r"企业划型|划型标准|"
+    # price-correction / precedence rules
+    r"单价乘以数量|前后不一致|大小写不一致|按照下列规定修正|"
+    r"(?:单价|总价|大写|小写|纸质版?|电子版?)[^。；]{0,24}为准|"
+    # staffing / count quotas without 分配 wording
+    r"按\s*\d+\s*(?:人|名|台|套|组)计算|全年共\s*\d+\s*天|"
+    r"每(?:周|日|班|厅|岗)[^。；]{0,24}\d+\s*(?:人|名|台)|"
+    r"配置[^。；]{0,18}\d+\s*(?:人|名|台|套)|"
+    # form duties: 加盖 is not 盖章, sealing / copies / backup refusal
+    r"加盖|封条|密封|签署|电子备份|份数|一式[壹贰叁肆伍陆柒捌玖拾\d]+份|"
+    r"不接受[^。；]{0,18}(?:文件|备份|报价|联合体|电子)|"
+    # qualification / certificate noun lists with no obligation verb
+    r"(?:一级|二级|三级|甲级|乙级)[^。；]{0,24}(?:资质|资格)|"
+    r"认证证书|资质证书|资格证书|执业资格|"
+    # warranty start-point, promise nouns, consistency, budget figures
+    r"保修期|质量保修|缺陷责任期|承诺(?:书|函|：|:|和措施|事项|的得)|"
+    r"(?:总价|报价|有效期|金额)[^。；]{0,24}一致|"
+    r"(?:采购预算|项目预算|预算金额)[^。；]{0,28}\d+\s*(?:元|万元)|"
+    r"(?:报价)?超过[^。；]{0,18}(?:采购预算|最高限价|预算金额)|"
+    # workload quantities, cost/risk bearing, content checklists
+    r"完成本项目[^。；]{0,24}\d|工作量[^。；]{0,18}\d|"
+    r"由(?:中标人|供应商|投标人|乙方|承包人|成交供应商)承担|"
+    r"(?:费用|风险)[^。；]{0,20}承担|包括但不限于|"
+    # submission verbs other than 提供, replacement / overdue duties
+    r"(?:提交|缴纳|交纳|出具|上传)[^。；]{0,24}"
+    r"(?:文件|材料|保证金|报告|证明|证书|发票|复印件)|"
+    r"无条件更换|(?:逾期|延期|推迟)[^。；]{0,28}(?:违约|支付|扣除|终止)|"
+    r"(?:\d+\s*(?:日内|天内|小时内|个工作日内))[^。；]{0,28}"
+    r"(?:完成|交付|响应|到场|修复|更换|提交|提供)|"
+    r"(?:每日|每周|每月|每季度|每年)[^。；]{0,28}"
+    r"(?:巡检|检查|报告|保养|维护|培训|值守|检测)|"
+    r"(?:驻场|值守|在岗)[^。；]{0,24}\d+\s*(?:人|名|小时)|"
+    # subject-less period / parameter / standard statements
+    r"(?:工期|服务期|质保期|保修期|维护期|响应时间|到场时间|修复时间)"
+    r"[^。；]{0,20}\d|(?:温度|湿度|照度|噪声)[^。；]{0,28}\d|"
+    r"(?:达到|符合)[^。；]{0,28}(?:标准|规范)|"
+    r"(?:采用|使用)[^。；]{0,28}(?:材料|设备|系统|工艺)|"
+    r"具有[^。；]{0,32}(?:资质|资格|证书|业绩|经验)|"
+    r"(?:注册资金|净资产|成立满|从业年限|经营年限)[^。；]{0,28}\d|"
+    r"(?:业绩|合同金额|项目金额)[^。；]{0,28}(?:万元|元)(?:以上|及以上)|"
+    # footnote / annex-note carriers (REQ gate ran before the
+    # implicit-carrier promotion, so note duties never reached it)
+    r"表下注|末页注|备注栏|附件\s*\d+[^。；]{0,28}注|"
+    r"^注[:：]|^备注[:：]|^附件\s*\d|"
+    r"(?:^|；)注[:：][^。；]{0,80}\d|备注[:：][^。；]{0,80}\d|"
+    # table-row parameters (markdown row with a numeric parameter)
+    r"^\|[^。；]{0,120}\d[^。；]{0,60}"
+    r"(?:℃|%|RH|dB|勒克斯|㎡|平方米|毫米|mm|kW|台|套|人|份|天|年)")
 
 
 _HEADING = re.compile(r"^\d+(?:\.\d+)*\s*[\u4e00-\u9fffA-Za-z]{2,18}$")
-_PAGE_NOISE = re.compile(r"\[\[p\.\d+\]\]|^.*招标文件\s*$")
+_PAGE_NOISE = re.compile(
+    r"^(?:\[\[p\.\d+\]\]\s*)?(?:第\s*\d+\s*页(?:\s*共\s*\d+\s*页)?|"
+    r"[^。；★▲须应不得]{0,24}招标文件)\s*$")
+_PAGE_MARK = re.compile(r"\[\[(?:p\.\d+|¶\d+|L\d+)\]\]\s*")
 # Conditional/background clauses: judged, but graded P2 so they stop
 # drowning the alarm list (measured 2026-12-14 R10: 联合体/开票/进口
 # 减免 clauses produced most 未响应 noise on a non-consortium bid).
@@ -353,11 +431,15 @@ def _rejoin_wrapped(tender):
     into 3-4 fragment clauses (R10: 44 clauses, most fragments)."""
     lines = []
     for ln in tender.splitlines():
-        s = ln.strip()
+        s = _PAGE_MARK.sub("", ln.strip())
         if not s or _PAGE_NOISE.match(s):
             continue
         if lines and not re.search(r"[。；;：:]$", lines[-1]) \
-                and not re.match(r"(\d+(?:\.\d+)+\s|（\d+）|\d+[．.、]\s)", s):
+                and not re.match(r"(\d+(?:\.\d+)+\s|（\d+）|\d+[．.、]\s|"
+                                 r"[①②③④⑤⑥⑦⑧⑨⑩]|[一二三四五六七八九十]+、|"
+                                 r"（[一二三四五六七八九十]+）|第[一二三四五六七八九十\d]+[章条]|"
+                                 r"附件\s*\d|表\s*\d|注[:：]|备注[:：]|表下注|末页注|"
+                                 r"[☑☐★▲]|[a-zA-Z][、．.]|\|)", s):
             lines[-1] += s
         else:
             lines.append(s)
@@ -396,10 +478,13 @@ def _grade(text):
     # unless they carry a red line.
     if re.search(r"★|▲|废标|无效|否决", text):
         return "P0"
+    if re.search(r"拒收|拒绝接收|不予通过|不予受理|按无效|取消.{0,6}资格", text):
+        return "P0"
     if _INFO_LABEL.match(text) and not re.search(
-            r"须|应|不得|禁止|不少于|不超过", text):
+            r"须|应|不得|禁止|不少于|不超过", text) \
+            and not _SUBSTANTIVE.search(text):
         return "P2"
-    if _SUBSTANTIVE.search(text) and not _P2_HINT.search(text):
+    if _SUBSTANTIVE.search(text):
         return "P0"
     if _SCORE_P2.search(text) and not re.search(
             r"资格|限价|截止|保证金", text):
@@ -407,7 +492,7 @@ def _grade(text):
     if _FORM_P2.search(text) and not re.search(
             r"份|盖章|签章|签字|公章", text):
         return "P2"
-    if _P0_HINT.search(text) and not _P2_HINT.search(text):
+    if _P0_HINT.search(text):
         return "P0"
     if _P2_HINT.search(text):
         return "P2"
@@ -440,7 +525,8 @@ def _segments(tender):
     labels split into their own segments."""
     lines = []
     for ln in tender.splitlines():
-        if _HEADING_LINE.match(ln):
+        if _HEADING_LINE.match(ln) and not re.search(
+                r"★|▲|须|应|不得|禁止|无效|废标|保证金|限价|\d+\s*(?:元|万元|%|天|年)", ln):
             continue
         t = ln.strip().replace("**", "")
         t = re.sub(r"^#{1,6}\s*", "", t)
@@ -458,6 +544,12 @@ def _segments(tender):
     text = re.sub(r"(?<=[^。；;\n])(项目编号：|项目名称：|采购人：|"
                   r"项目预算：|招标方式：|投标截止时间：)",
                   r"\n\1", text)
+    # round31 A: footnote / annex-note duties glued onto the previous
+    # sentence (excerpt concatenation, PDF columns) get their own
+    # segment so the carrier promotion can see them.
+    text = re.sub(r"(?<=[^。；;\n])((?<![下页\d])注[:：]|"
+                  r"(?<!\d)表下注[:：]|(?<!\d)末页注[:：]|"
+                  r"附件\s*\d+[^。；\n]{0,16}注[:：])", r"\n\1", text)
     segs = []
     for part in re.split(r"(?<=[。；;])|\n", text):
         seg = re.sub(r"\s+", "", part).strip("。；;")
@@ -559,10 +651,11 @@ def _clause_keep_guard(t):
     if re.search(r'(?:投标|响应)(?:文件)?(?:无效|被否决)|无效响应处理|'
                  r'取消.{0,6}资格|否决投标|未实质性响应', t):
         return True
-    if re.search(r'(?:保证金|违约金|质保金|付款|支付|工期|限价|税率|保修|质保)'
-                 r'[^。；]{0,24}\d+(?:\.\d+)?\s*(?:%|％|元|天|日|年|个月)', t) \
-            and not re.search(r'退还|扣除|参加评审|不收取|[:：]\s*[/_＊*]', t):
-        return True
+    for _seg in re.split(r'[，。；;]', t):
+        if re.search(r'(?:保证金|违约金|质保金|付款|支付|工期|限价|税率|保修|质保)'
+                     r'[^。；]{0,24}\d[\d,]*(?:\.\d+)?\s*(?:%|％|亿元|万元|元|天|日|年|个月)', _seg) \
+                and not re.search(r'退还|扣除|参加评审|不收取|[:：]\s*[/_＊*]', _seg):
+            return True
     if re.search(r'不同供应商委托同一|同一单位或者个人办理', t):
         return True
     # round15: numeric parameter / allocation duties have no bidder
@@ -680,7 +773,8 @@ def _round15_noise(t):
             and not re.search(r'须|必须|应当|不得|应加盖|应签字', t) \
             and len(t) < 120:
         return True
-    if re.search(r'(?:声明函|承诺函|承诺书|声明书)[^。；]{0,20}[:：]\s*$', t):
+    if re.search(r'(?:声明函|承诺函|承诺书|声明书)[^。；]{0,20}[:：]\s*$', t) \
+            and not re.search(r'须|必须|应|提交|提供|★|▲', t):
         return True
     if re.search(r'致\s*\(采购人或采购代理机构\)\s*[:：]?\s*$', t):
         return True
@@ -688,9 +782,12 @@ def _round15_noise(t):
     if re.match(r'^(?:\d+(?:\.\d+)*[.、]?|[一二三四五六七八九十]+、|'
                 r'第\d+条)[^。；：:]{2,18}$', t) \
             and not re.search(r'应|须|不得|必须|提供|提交|承担|保证金|'
-                              r'违约|资格|★|▲', t):
+                              r'违约|资格|★|▲|严禁|禁止|需|缴纳|无效|废标|'
+                              r'不少于|不低于|不超过|不高于|分包|转包|'
+                              r'\d+\s*(?:年|天|日|%|元|人|小时)', t):
         return True
-    if re.match(r'^[^。；]{2,14}关于[^。；]{2,12}的约定$', t):
+    if re.match(r'^[^。；]{2,14}关于[^。；]{2,12}的约定$', t) \
+            and not re.search(r'须|必须|应当|不得|禁止|严禁', t):
         return True
     # bidder exemption / no-action clauses
     if re.search(r'(?:乙方|承包人|供应商)不承担[^。；]{0,10}责任', t) \
@@ -746,8 +843,8 @@ def _round15_noise(t):
     # other-party duty, bidder only as object （甲方应向乙方支付...)
     if re.search(r'(?:甲方|采购人|发包人|采购代理机构|代理机构|招标人)'
                  r'[^。；]{0,24}(?:应当|应|须|将|有权|负责)', t) \
-            and not re.search(r'(?:乙方|承包人|供应商|投标人)'
-                              r'(?:应|须|必须|不得)', t):
+            and not re.search(r'(?:乙方|承包人|供应商|投标人|中标人|成交供应商)'
+                              r'[^。；]{0,12}(?:应|须|必须|不得)', t):
         return True
     # contract boilerplate with no bidder-side duty verb
     if re.search(r'合同当事人|本合同|专用合同条款|通用合同条款', t) \
@@ -764,7 +861,8 @@ def _round15_noise(t):
         return True
     # interpretive clauses （以...为准/所称/有效组成部分）
     if re.search(r'所称|以[^。；]{0,24}为准|有效组成部分|'
-                 r'不因[^。；]{0,16}而失效', t):
+                 r'不因[^。；]{0,16}而失效', t) \
+            and not re.search(r'必须|须|应当|不得|禁止', t):
         return True
     # bidder right/permission, no duty
     if re.search(r'(?:乙方|承包人|供应商|投标人|中标人)(?:有权|可以)', t) \
@@ -788,7 +886,7 @@ def _round15_noise(t):
                  r'酌情推迟|磋商程序采取|信用记录查询[^。；]{0,30}视同', t):
         return True
     if re.search(r'地址[:：][^。；]{0,40}联系人[:：][^。；]{0,30}电话[:：]|'
-                 r'^第\d+页共\d+页|序号[^。；]{0,20}名称[^。；]{0,20}备注', t):
+                 r'^第\d+页共\d+页\s*$|序号[^。；]{0,20}名称[^。；]{0,20}备注', t):
         return True
     if re.search(r'^\d+[、.][^。；]{2,24}[（(]\d+-\d+分[）)]评审内容|'
                  r'价格评分[＝=]|报价得分[＝=][^。；]{0,24}基准价|'
@@ -803,7 +901,9 @@ def _round15_noise(t):
     # bare numbered heading without obligation verb
     if re.match(r'^(?:\d+(?:\.\d+)*[.、]?|[一二三四五六七八九十]+、)'
                 r'[^。；：:]{2,20}$', t) \
-            and not re.search(_OBLIG_VERB, t):
+            and not re.search(_OBLIG_VERB, t) \
+            and not re.search(r'严禁|禁止|不少于|不低于|不超过|无效|废标|'
+                              r'\d+\s*(?:年|天|日|%|元|人|小时)', t):
         return True
     return False
 
@@ -955,6 +1055,7 @@ def _is_noise_clause(t):
 # the wide-noise detector; it no longer means "discard".
 
 def _hard_drop_guard(t):
+    if _embedded_duty_clause(t): return True
     if _strong_keep_clause(t): return True
     if re.search(r'[★▲]',t): return True
     if re.search(r'(?:须|应|需|必须)(?:提供|提交|附|出具)|证明材料|声明函|承诺函|承诺书',t) and re.search(r'须|应|需|必须|提供|提交|附',t): return True
@@ -973,7 +1074,8 @@ def _hard_drop_guard(t):
 def _hard_drop_clause(t):
     if _hard_drop_guard(t): return None
     # definition pure
-    if re.search(r'(?:是指|系指|指的是|所称|以下简称|定义如下|词语含义)',t) and not re.search(r'须|必须|不得|应当[^。；]{0,12}(?:提供|提交|承担|支付)',t):
+    _t_def = re.sub(r'[（(]以下简称[^）)]*[）)]', '', t)
+    if re.search(r'(?:是指|系指|指的是|所称|以下简称|定义如下|词语含义)',t) and not re.search(r'须|必须|不得|应(?!用|答|急|对)|应当|负责|派驻|驻场',_t_def):
         return '定义'
     if re.search(r'^(?:\d+(?:\.\d+)*)?[^。；]{2,20}(?:定义|含义)\s*$',t): return '定义'
     # scoring pure: tier/points/method, no material duty (guarded)
@@ -985,9 +1087,20 @@ def _hard_drop_clause(t):
     if re.search(r'_{3,}|\*{3,}',t) and not re.search(r'具体内容|情况|声明|承诺|不得|虚假',t): return '表单'
     if re.search(r'(?:签字或盖章|签字或签章|单位公章|（公章）|（盖章）|电子签章)[）)]?\s*[:：]?\s*$',t): return '表单'
     if re.match(r'^(?:附件\s*\d+(?:[-－]\d+)?[:：]?|第[一二三四五六七八九十\d]+章|[\d.]+[、.]?)?[^。；：:]{2,24}(?:一览表|情况表|响应表|偏离表|格式|证明书|授权委托书|声明书|承诺书)\s*(?:（格式）)?\s*$',t): return '表单'
-    if re.match(r'^(?:\d+(?:\.\d+)*[.、]?|[一二三四五六七八九十]+、|第\d+条)[^。；：:]{2,20}$',t) and not re.search(r'应|须|不得|必须|提供|提交|承担|保证金|违约|资格|★|▲',t): return '表单标题'
+    if re.match(r'^(?:\d+(?:\.\d+)*[.、]?|[一二三四五六七八九十]+、|第\d+条)[^。；：:]{2,20}$',t) and not re.search(r'应|须|不得|必须|提供|提交|承担|保证金|违约|资格|★|▲|严禁|禁止|需|缴纳|无效|废标|否决|分包|转包|联合体|串通|不少于|不低于|不超过',t): return '表单标题'
     if re.search(r'^(?:投标人|供应商|法定代表人|法人代表|单位名称|承诺人|响应人)[^。；]{0,20}[:：]\s*$',t): return '表单'
     if re.search(r'日期[:：]\s*(?:年\s*月\s*日)?\s*$',t) and len(t)<60: return '表单'
+    # round31 A burden: pure fill-in blanks / dangling fragments with
+    # no duty verb, number-duty or material noun are form residue,
+    # not retained P2 (embedded/strong duties rescued by guard above)
+    if re.search(r'(?:法定代表人|授权代表|被授权人|投标人|供应商|单位名称|'
+                 r'联系人|联系电话|地址|日期|签字|盖章|公章)[^。；]{0,18}[:：]\s*$',t) \
+       and not re.search(r'须|应|必须|不得|提供|提交|承担',t): return '表单'
+    if len(t)<=16 and not re.search(r'[★▲]|须|应|不得|必须|保证金|违约|资格|'
+                                    r'无效|提供|提交|承担|不接受|禁止|严禁|分包|转包|加盖|密封|'
+                                    r'签署|备份|份数|正本|副本|一致|'
+                                    r'\d+\s*(?:%|元|天|人|份|台)',t):
+        return '碎片'
     # procedure pure: committee/purchaser/agent acts, no bidder duty/consequence
     if re.search(r'(?:磋商小组|评标委员会|评审小组|评审委员会|评审专家)',t) \
        and re.search(r'组成|审查|评审|推荐|确定|打分|评分|排序|保密|回避|补足|告知|编写评审报告|综合比较|评价|启动[^。；]{0,12}程序|成员',t) \
@@ -1005,7 +1118,9 @@ def _hard_drop_clause(t):
 def _alarm_guard_clause(t):
     if _strong_keep_clause(t): return True
     if re.search(r'[★▲]',t): return True
-    if re.search(r'(?<!不)(?:须|应|需|必须)(?:提供|提交|附|出具)[^。；]{0,30}(?:证书|证明|报告|复印件|扫描件|声明函|承诺函|材料|文件|营业执照)',t) and not re.search(r'不需提供|无需提供|无须提供',t): return True
+    for _seg in re.split(r'[，。；;]|但', t):
+        if re.search(r'(?<!不)(?:须|应|需|必须)(?:提供|提交|附|出具)[^。；]{0,30}(?:证书|证明|报告|复印件|扫描件|声明函|承诺函|材料|文件|营业执照)',_seg) and not re.search(r'不需提供|无需提供|无须提供',_seg): return True
+    if re.search(r'(?:投标|响应|报价)(?:文件)?(?:将)?(?:被)?(?:视为|认定为|按)?无效|无效(?:投标|响应|文件)|按废标|作废标|否决投标|拒收|不予受理',t): return True
     if re.search(r'(?:投标人|供应商|承包人|乙方|中标人|我方|我公司)(?:不得|禁止|严禁|必须|应当|须(?!知))[^。；]{0,40}(?:无效|废标|否决|取消|违约|承担|提供|提交|缴纳|保证金|分包|转包|串通|行贿|控股)',t): return True
     if re.search(r'控股|行贿|恶意串通|不得参加投标|取消[^。；]{0,8}资格',t): return True
     return False
@@ -1035,7 +1150,7 @@ def _wide_p2_clause(t):
     if re.search(r'(?:方案|预案|理解|分析)[^。；]{0,40}(?:详细|完善|可行性强|准确理解|全面理解|针对性强|合理性强)',t) and not re.search(r'须|应提供|必须|不得',t):
         return '评分描述'
     # definition / interpretive / applicability
-    if re.search(r'(?:是指|系指|指的是|所称|以下简称|仅适用于|采用[^。；]{0,30}合同条件|合同文件的?优先顺序|有效组成部分|以[^。；]{0,24}为准)',t):
+    if re.search(r'(?:是指|系指|指的是|所称|以下简称|仅适用于|采用[^。；]{0,30}合同条件|合同文件的?优先顺序|有效组成部分|以[^。；]{0,24}为准)',t) and not re.search(r'须|必须|应当|不得|禁止|应(?!用|答|急|对)|负责|派驻|驻场', re.sub(r'[（(]以下简称[^）)]*[）)]', '', t)):
         return '定义解释'
     # policy background
     if re.search(r'(?:各级政府部门|各地区|各部门|国务院|财政部|事业单位[^。；]{0,30}不属于中小企业|中小企业划型|政府采购促进中小企业|节能产品|环境标志产品|正版软件|政策告知|融资|贷款服务)',t) \
@@ -1046,18 +1161,18 @@ def _wide_p2_clause(t):
     if re.match(r'^(?:项目编号|项目名称|采购人|招标人|项目预算|预算金额|采购方式|招标方式|建设地点|资金来源|代理机构|联系人|联系电话)[：:]',t): return '背景信息'
     # form residue / heading / fill blank
     if re.search(r'_{3,}|\*{3,}',t): return '表单残留'
-    if re.match(r'^(?:\d+(?:\.\d+)*[.、]?|[一二三四五六七八九十]+、|第\d+条)[^。；：:]{2,22}$',t) and not re.search(r'应|须|不得|必须|提供|提交|承担|保证金|违约|资格',t): return '标题残留'
+    if re.match(r'^(?:\d+(?:\.\d+)*[.、]?|[一二三四五六七八九十]+、|第\d+条)[^。；：:]{2,22}$',t) and not re.search(r'应|须|不得|必须|提供|提交|承担|保证金|违约|资格|严禁|禁止|需|缴纳|无效|废标|否决|分包|转包|联合体|串通|不少于|不低于|不超过|不高于|禁止|≥|≤|\d+\s*(?:年|天|日|%|元|人)',t): return '标题残留'
     if re.search(r'(?:粘贴[^。；]{0,20}扫描件|授权委托书（格式）|响应文件有关格式|投标文件有关格式|（格式）)',t) and not re.search(r'须|必须|应当[^。；]{0,16}(?:提供|提交|盖章|签字)',t): return '表单残留'
     # contract boilerplate / bilateral / other-party rights
     if re.search(r'(?:双方应|合同当事人|本合同|专用合同条款|通用合同条款|不可抗力[^。；]{0,30}(?:磋商|免除|不承担)|争议[^。；]{0,20}(?:和解|协商|仲裁|诉讼))',t) \
        and not re.search(r'(?:乙方|承包人|供应商|投标人)(?:应|须|必须|不得|承担|负责|提供|提交|支付)',t):
         return '合同套话'
     if re.search(r'(?:乙方|承包人|供应商|投标人|中标人)(?:有权|可以)',t) and not re.search(r'须|必须|不得|应当',t): return '权利许可'
-    if re.search(r'(?:乙方|承包人|供应商)不承担[^。；]{0,12}责任',t): return '免责'
+    if re.search(r'(?:乙方|承包人|供应商)不承担[^。；]{0,12}责任',t) and not re.search(r'须|必须|应当|不得|禁止|无效|废标|保证金|投保|缴纳',t): return '免责'
     # fragments: dangling conditional / unclosed / intro without items
-    if re.search(r'(?:的|或者|以及|包括但不限于：?|如下：?|要求为：?|情形之一：?)\s*$',t) and not re.search(r'须提供|应提交|不得|无效|废标',t): return '碎片'
+    if re.search(r'(?:的|或者|以及|包括但不限于：?|如下：?|要求为：?|情形之一：?)\s*$',t) and not re.search(r'须提供|应提交|不得|无效|废标|应|应当|需|必须|具备|具有|不少于|不低于|不超过',t): return '碎片'
     if t.count('（')>t.count('）')+1 or t.count('(')>t.count(')')+1: return '碎片'
-    if len(t)<=16 and not re.search(r'★|▲|须|不得|保证金|违约|资格|无效',t): return '碎片'
+    if len(t)<=16 and not re.search(r'★|▲|须|不得|保证金|违约|资格|无效|不少于|不低于|不超过|不高于|需|严禁|禁止|到场|响应|\d+\s*(?:年|个月|天|日|小时|%|元|人|台|套|份)',t): return '碎片'
     # bidder only as object / passive mention
     if re.search(r'(?:向|对|给|为|通知|告知|要求)(?:乙方|承包人|供应商|投标人)',t) and not re.search(r'(?:乙方|承包人|供应商|投标人)(?:应|须|必须|不得|承担|负责)',t): return '投标人作宾语'
     # --- round16 wide expansion (retained-noise types) ---
@@ -1102,7 +1217,10 @@ _IMPLICIT_CARRIER = re.compile(
     # (招标附件册《投标文件格式》末页注 / 前附表第7行) were graded P2,
     # copies mines 0/4 alarm-grade despite explicit form-review duty.
     r"|附件册[^。；]{0,30}(?:表下注|备注栏|末页注|前附表)"
-    r"|(?:表下注|备注栏|末页注)\d*[:：]|前附表第\d+行[:：]")
+    r"|(?:表下注|备注栏|末页注)\d*[:：]|前附表第\d+行[:：]"
+    # round31 A: plain footnote / remark / annex-note carriers
+    r"|(?:^|；)(?:注|备注)[:：]|附件\s*\d+[^。；]{0,28}注[:：]"
+    r"|附件册[^。；]{0,28}注[:：]")
 _POINTER_ONLY = re.compile(
     r"(?:见|按|详见)[^。；]{0,20}(?:附件\s*\d+|合同专用条款|表下注|备注栏)")
 
@@ -1123,15 +1241,78 @@ def _pointer_only_clause(t):
     separately only duplicates alarms."""
     return bool(_POINTER_ONLY.search(t)) and not re.search(
         r"\d+\s*(?:%|元|万元|天|日|个月|年|人|台|套|份|次|分贝)|"
-        r"不得|禁止|不予|无效|实质性", t)
+        r"不得|禁止|不予|无效|实质性|须|必须|应当|需|提供|提交|附", t)
 
-def _clause_disposition(t):
+def _embedded_duty_clause(t):
+    """round31 A: a real bidder duty embedded in a scoring / contract /
+    definition / table segment. Such segments were hard-dropped as
+    评分/程序 or retained at P2, so the duty never alarmed (round30:
+    未提供相对应内容, 人员调动须经同意, 工作组织计划内容清单, SME
+    划型阈值, 单价乘数量为准, 计数定额, 表格参数行). Narrow shapes
+    only; pure scoring tiers / definitions / procedure stay dropped
+    or P2 via the existing paths."""
+    if re.search(r"未提供[^。；]{0,28}(?:内容|材料|证明|证书|相对应)", t):
+        return True
+    if re.search(r"(?:人员|项目负责人|调动|更换|撤离)[^。；]{0,32}"
+                 r"须经[^。；]{0,18}(?:同意|批准)", t):
+        return True
+    if re.search(r"包括但不限于[^。；]{0,60}"
+                 r"(?:计划|方案|组织|架构|职责|进度|机制|措施)", t):
+        return True
+    if re.search(r"(?:从业人员|从业人数|员工人数|营业收入|营业额|"
+                 r"资产总额|注册资本)[^。；]{0,40}"
+                 r"(?:为|属于|划为|认定为)(?:中型|小型|微型|大型)企业", t):
+        return True
+    if re.search(r"单价乘以数量|(?:报价|总价|大小写)[^。；]{0,24}"
+                 r"(?:不一致[^。；]{0,24}(?:修正|为准)|为准)", t):
+        return True
+    if re.search(r"按\s*\d+\s*(?:人|名|台|套|组)计算|全年共\s*\d+\s*天|"
+                 r"(?:逐厅|逐岗|每厅|每岗|每班|每日|每夜)[^。；]{0,28}"
+                 r"\d+\s*(?:人|名|台|套)|"
+                 r"(?:配置|配备|安排|派驻)[^。；]{0,24}"
+                 r"\d+\s*(?:人|名|台|套)(?:以上|及以上)?", t):
+        return True
+    if re.search(r"每(?:提供|提交)[^。；]{0,28}得\s*\d|不重复计分", t):
+        return True
+    if re.search(r"(?:方案|计划|承诺|管理制度|组织架构)[^。；]{0,36}"
+                 r"(?:须|应|必须)(?:包含|包括|涵盖|明确|列明)", t):
+        return True
+    if re.search(r"缺(?:项|失|漏)[^。；]{0,20}(?:扣|不得分|得0分)|"
+                 r"承诺[^。；]{0,48}得\s*\d+(?:\.\d+)?\s*分", t):
+        return True
+    if re.search(r"(?:乙方|承包人|供应商|中标人)[^。；]{0,36}"
+                 r"(?:违约|逾期|延期|未按|未在)[^。；]{0,36}"
+                 r"(?:违约金|赔偿|扣除|支付|终止合同|解除合同)", t):
+        return True
+    if (t.startswith("|") or t.count("|") >= 2) and re.search(
+            r"\d[^。；]{0,60}(?:℃|%|RH|dB|勒克斯|㎡|平方米|毫米|mm|kW|"
+            r"台|套|人|份|天|年)", t) and re.search(
+            r"不低于|不超过|不少于|不大于|±|精度|误差|控制|参数|要求|"
+            r"温度|湿度|照度|噪声|数量|配置", t):
+        return True
+    if re.search(r"(?:乙方|供应商|承包人|中标人)[^。；]{0,36}"
+                 r"(?:提供|提交|出具)[^。；]{0,24}"
+                 r"(?:发票|证明|材料|报告|证书)", t) and re.search(
+            r"付款|支付|合同|验收", t):
+        return True
+    if re.search(r"保密[^。；]{0,36}(?:年|期限|义务)|"
+                 r"知识产权[^。；]{0,36}(?:归|属于|转让|所有)", t):
+        return True
+    if re.search(r"(?:响应文件|投标文件)[^。；]{0,28}"
+                 r"(?:份数|一式|正本|副本|电子版|壹份|一份)", t) and re.search(
+            r"份|电子版", t):
+        return True
+    return False
+
+
+def _clause_disposition_inner(t):
     w0=_wide_p2_clause(t)
     if w0 in ('评分描述','表单残留') and re.search(r'主观分|客观分|综合打分|在此粘贴|_{3,}',t):
         return ('p2',w0)
     if re.search(r'(?:甲方|发包人)[^。；]{0,24}(?:迟延支付|逾期支付|拒付)[^。；]{0,40}乙方有权|监理人应在收到|可不再重复提交|投标人不需提供|无需投标人|甲方在任何时候可以向乙方发出',t):
         return ('p2','他方主体/豁免')
     if _implicit_carrier_clause(t): return ('keep','隐含载体义务')
+    if _embedded_duty_clause(t): return ('keep','内嵌义务')
     if _pointer_only_clause(t): return ('p2','交叉引用指针')
     if _strong_keep_clause(t): return ('keep','强护栏')
     h=_hard_drop_clause(t)
@@ -1139,6 +1320,22 @@ def _clause_disposition(t):
     w=_wide_p2_clause(t)
     if w: return ('p2',w)
     return ('keep','')
+
+
+def _clause_disposition(t):
+    disp, why = _clause_disposition_inner(t)
+    if disp == 'keep':
+        return (disp, why)  # preserve original keep reason
+    # round31 D: red-line consequence/star in the same segment vetoes
+    # downgrade/drop (composite exemption+duty clauses were swallowed
+    # by whichever branch matched first)
+    _red = re.sub(r'不作为[^。；]{0,12}(?:无效|废标)[^。；]{0,6}条件', '', t)
+    if re.search(r'[★▲]', t) or re.search(
+            r'(?:投标|响应|报价)(?:文件)?(?:将)?(?:被)?(?:视为|认定为|按)?无效|'
+            r'无效(?:投标|响应|文件)|按废标|作废标|废标处理|否决投标|'
+            r'取消[^。；]{0,8}资格|拒收|不予受理|不予通过', _red):
+        return ('keep', '红线后果护栏')
+    return (disp, why)
 
 def derive_clause_pool(tender):
     """(clauses, hard_dropped): clauses = keep+P2 retained with
@@ -1188,6 +1385,16 @@ definition/form discards with reasons, for audit/sampling."""
             groups.append(seg + "；" + segs[i + 1])
             i += 2
             continue
+        if seg.startswith("|"):
+            # round31 A: a parameter table is one judgeable unit;
+            # rows merged (chunked) instead of one clause per row.
+            grp, j = [], i
+            while j < len(segs) and segs[j].startswith("|") \
+                    and len(grp) < 6 \
+                    and sum(len(x) for x in grp) < 900:
+                grp.append(segs[j]); j += 1
+            if len(grp) >= 2:
+                groups.append("；".join(grp)); i = j; continue
         if _ENUM.match(seg):
             grp, j, last = [], i, 0
             while j < len(segs) and _ENUM.match(segs[j]) \
@@ -1200,7 +1407,7 @@ definition/form discards with reasons, for audit/sampling."""
                     last = n
                 grp.append(segs[j])
                 j += 1
-            if len(grp) >= 3:
+            if len(grp) >= 2:  # round31 A: pairs merge too (burden)
                 groups.append("；".join(grp))
                 i = j
                 continue
@@ -1211,7 +1418,10 @@ definition/form discards with reasons, for audit/sampling."""
     # scoring/definition/form only, recorded in hard_dropped).
     raw, hard_raw, seen = [], [], set()
     for seg in groups:
-        if seg in seen or not REQ_HINT.search(seg):
+        if seg in seen or not (REQ_HINT.search(seg) or (
+                seg.startswith("|") and re.search(
+                    r"\d[^。；]{0,80}(?:℃|%|RH|dB|勒克斯|㎡|平方米|"
+                    r"毫米|mm|kW|台|套|人|份|天|年)", seg))):
             continue
         if len(seg) < 10 and not re.search(r"[★▲]", seg):
             continue  # short ★/▲ duties (★须提供检测报告) are kept
@@ -1227,8 +1437,9 @@ definition/form discards with reasons, for audit/sampling."""
     clauses = []
     for i, rec in enumerate(kept):
         grade = "P2" if rec["disposition"] == "p2" else _grade(rec["text"])
-        if rec["disposition_reason"] == "隐含载体义务" and grade == "P2":
-            grade = "P1"  # round20: carrier duty must alarm, not note
+        if rec["disposition_reason"] in ("隐含载体义务", "内嵌义务") \
+                and grade == "P2":
+            grade = "P1"  # round20/31: carrier/embedded duty must alarm
         clauses.append({"id": "T%02d" % (i + 1), "text": rec["text"],
                         "grade": grade,
                         "disposition": rec["disposition"],
@@ -1277,7 +1488,7 @@ def p2_priority(clause):
         score += 2
     if re.search(r"得分|分值|主观分|客观分|评分标准|评分办法", t):
         score -= 6
-    if re.search(r"须|应|必须|应当", t):
+    if re.search(r"须|必须|应当|应(?![用答急对变供商])", t):
         score += 2
     reason = clause.get("disposition_reason", "")
     if reason in _P2_LOW_REASON:
@@ -1310,6 +1521,83 @@ def select_p2(clauses, fraction=0.35, sample_rate=0.10):
     return judge, deferred
 
 
+# round31 B: P2 deferred two-stage escalation. P2 grading exists to
+# keep background/conditional/form clauses from drowning alarms,
+# but blanket filtering also blocks true obligations that happen to
+# sit in P2-shaped clauses (r30: 4/30 harmful flips filtered, 9/30
+# deferred-unjudged under priority). Escalation is deterministic
+# and auditable: keyword trigger on the clause, high p2_priority,
+# or a defect verdict anchored by valid evidence naming a concrete
+# numeric/date/material/redline gap. Vague-only P2 defects stay
+# noted (burden/no-evidence governance), never silently dropped.
+_P2_ESC_TRIGGER = re.compile(
+    r"废标|无效|否决|资格|保证金|质保金|保函|违约|赔偿|罚款|解除|"
+    r"付款|保密|签章|盖章|签字|公章|密封|联合体|分包|控股|失信|"
+    r"证书|检测报告|证明材料|须提供|应提供|须提交|应提交|★|▲")
+_P2_ESC_MATERIAL = re.compile(
+    r"证书|报告|证明|材料|附件|名单|清单|复印件|原件|截图")
+_P2_ESC_CONCRETE = re.compile(
+    r"\d|%|％|金额|比例|数量|日期|期限|有效期|届满|截止|材料|证书|"
+    r"证明|附件|报告|废标|无效|资格|保证金|签章|盖章|密封|联合体|"
+    r"分包|控股|失信")
+P2_ESCALATION_PRIORITY_MIN = 12
+
+
+def p2_escalation(clause, finding=None):
+    """(escalate, reason) for a P2 clause/finding pair.
+
+    Pure function, no model call. Only defect verdicts escalate
+    (a 响应 P2 clause needs no alarm); with finding=None the
+    clause-side keyword/priority triggers alone decide (pre-screen
+    use). finding must carry verdict/evidence_valid/reason as set
+    by the evidence guard in main()."""
+    if clause.get("grade") != "P2":
+        return False, ""
+    if finding is not None and finding.get("verdict") in (None, "响应"):
+        return False, ""
+    t = clause.get("text", "")
+    if finding is not None \
+            and finding.get("verdict") in ("矛盾", "未响应") \
+            and finding.get("evidence_valid") \
+            and _P2_ESC_CONCRETE.search(
+                (finding.get("reason") or "") + t):
+        return True, "缺陷判定+有效证据+具体缺项"
+    if finding is not None \
+            and finding.get("verdict") == "部分响应" \
+            and finding.get("evidence_valid") \
+            and _P2_ESC_CONCRETE.search(finding.get("reason") or ""):
+        return True, "部分响应+有效证据+具体缺项"
+    m = _P2_ESC_TRIGGER.search(t)
+    if m and (_P2_NUM.search(t) or _P2_ESC_MATERIAL.search(t)):
+        return True, "关键词触发:%s" % m.group(0)
+    if p2_priority(clause) >= P2_ESCALATION_PRIORITY_MIN:
+        return True, "p2_priority>=%d" % P2_ESCALATION_PRIORITY_MIN
+    return False, ""
+
+
+def apply_p2_escalation(findings, clauses):
+    """Upgrade escalated P2 defect findings to P1 in place.
+
+    Returns list of escalated ids. original_grade/escalation_reason
+    retained on each upgraded finding; non-escalated findings are
+    untouched (they keep the explicit noted/conflict path)."""
+    clause_of = {c["id"]: c for c in clauses}
+    escalated = []
+    for f in findings:
+        if f.get("grade") != "P2":
+            continue
+        clause = clause_of.get(f.get("id")) or {
+            "id": f.get("id"), "grade": "P2", "text": ""}
+        ok, why = p2_escalation(clause, f)
+        if ok:
+            f["original_grade"] = "P2"
+            f["grade"] = "P1"
+            f["p2_escalated"] = True
+            f["escalation_reason"] = why
+            escalated.append(f.get("id"))
+    return escalated
+
+
 def _dedup_recs(recs):
     """Near-duplicate dedup (same obligation restated in two
     articles): char-bigram Jaccard > 0.60 keeps the longer statement
@@ -1321,6 +1609,9 @@ def _dedup_recs(recs):
     for rec in recs:
         rec["_bg"] = _bigrams(rec["text"])
         rec["_nums"] = set(re.findall(r"\d+(?:\.\d+)?", rec["text"]))
+        rec["_nums"] |= set(re.findall(
+            r"[一二三四五六七八九十百千万两]+(?=年|个月|月|天|日|人|名|台|套|份|元|%)",
+            rec["text"]))
     kept = []
     # Inverted bigram index over kept records: a duplicate must share
     # bigrams, so only kept records sharing >=1 bigram are compared
@@ -1337,6 +1628,10 @@ def _dedup_recs(recs):
         for ki, inter in shared.items():
             k = kept[ki]
             bk, k_nums = k["_bg"], k["_nums"]
+            if (("★" in rec["text"]) != ("★" in k["text"])
+                    or ("▲" in rec["text"]) != ("▲" in k["text"])
+                    or rec.get("disposition") != k.get("disposition")):
+                continue
             jac = inter / max(1, len(bs) + len(bk) - inter)
             contain = inter / max(1, min(len(bs), len(bk)))
             if s_nums == k_nums and jac > 0.60:
@@ -1377,7 +1672,18 @@ def validate_evidence(ev, bid_norm):
     flips were single-evidence anchoring of multi-problem reasons).
     Returns (kept_evidence, n_kept, n_dropped)."""
     raw = [x.strip() for x in re.split(r"[；;。]", ev or "") if norm(x)]
-    kept = [x for x in raw if norm(x) in bid_norm]
+    def _anchored(x):
+        nx = norm(x)
+        if nx not in bid_norm:
+            return False
+        # a digit run must occur with digit boundaries: 质保期1 must
+        # not anchor inside 质保期10年, nor 25000 across table cells
+        for run in re.findall(r"\d+(?:\.\d+)?", nx):
+            if not re.search(r"(?<![\d.])" + re.escape(run) + r"(?![\d.])",
+                             bid_norm):
+                return False
+        return True
+    kept = [x for x in raw if _anchored(x)]
     return "；".join(kept), len(kept), len(raw) - len(kept)
 
 
@@ -1407,7 +1713,7 @@ SYSTEM = """你是审标语义判定员。逐条判定投标文件对招标条�
 - 只输出 JSON 数组，不要其他文字。每条格式：{"id": "条款id", "verdict": "响应", "evidence": "原文摘录1；原文摘录2", "reason": "逐项理由，含关键数字，与evidence各段对应"}，verdict 只能取 响应/部分响应/未响应/矛盾/未找到证据 之一。"""
 
 
-_VOLUME_HEAD = re.compile(r"^===\s*(.+?)\s*===\s*$", re.M)
+_VOLUME_HEAD = re.compile(r"^===[ \t]*(.+?)[ \t]*===[ \t]*$", re.M)
 
 
 def split_volumes(text):
@@ -1426,6 +1732,16 @@ def split_volumes(text):
     return vols
 
 
+def _read_text_strict(path):
+    raw = open(path, "rb").read()
+    for enc in ("utf-8-sig", "gb18030"):
+        try:
+            return raw.decode(enc)
+        except UnicodeDecodeError:
+            continue
+    raise ValueError("文件编码无法识别（非UTF-8/GB18030）: %s" % path)
+
+
 def read_volumes(arg):
     """tender/bid CLI arg: one file, or comma-separated volume files
     concatenated with `=== filename ===` headers (round21 multi-doc).
@@ -1433,12 +1749,11 @@ def read_volumes(arg):
     import os as _os
     paths = [x for x in arg.split(",") if x]
     if len(paths) == 1:
-        return (open(paths[0], encoding="utf-8",
-                     errors="replace").read(), paths)
+        return (_read_text_strict(paths[0]), paths)
     parts = []
     _seen_names = {}
     for path in paths:
-        body = open(path, encoding="utf-8", errors="replace").read()
+        body = _read_text_strict(path)
         _name = _os.path.basename(path)
         _seen_names[_name] = _seen_names.get(_name, 0) + 1
         if _seen_names[_name] > 1:  # round24 L09: same basename != same volume
@@ -1480,7 +1795,8 @@ _SYNONYM_GROUPS = [("停电", "断电"), ("两小时", "一百二十分钟", "12
 def _expand_synonyms(s):
     out = s or ""
     for grp in _SYNONYM_GROUPS:
-        if any(w in out for w in grp):
+        if any(re.search(r"(?<![\d.])" + re.escape(w) + r"(?![\d])", out)
+               if w[0].isdigit() else w in out for w in grp):
             out += "".join(grp)
     return out
 
@@ -1563,33 +1879,40 @@ def _classify_pool_error(e):
 
 
 def parse_json_array(txt):
-    # First decodable JSON array in txt (round13: model may prefix a
-    # bracketed label; greedy match feeds label+array to json.loads
-    # and crashes the whole lane). Round18: no array =
-    # BatchDegenerate (empty/refusal/parse), caller split-retries.
+    # Collect every decodable array; only arrays carrying finding
+    # dicts (with id) count as verdict arrays. A bracketed label
+    # [1] before the verdict array is skipped (round13), a second
+    # verdict array anywhere after -- even past a [1] citation --
+    # is ambiguous and rejected (round25 F03 / round31 D).
     body = (txt or "").strip()
     if not body:
         raise BatchDegenerate("empty_text", "模型返回空内容")
     dec = json.JSONDecoder()
-    for i, ch in enumerate(body):
-        if ch != "[":
+    verdict_arrays, other_arrays, i = [], [], 0
+    while i < len(body):
+        if body[i] != "[":
+            i += 1
             continue
         try:
-            obj, _ = dec.raw_decode(body[i:])
+            obj, end = dec.raw_decode(body[i:])
         except ValueError:
+            i += 1
             continue
         if isinstance(obj, list):
-            # round25 F03: a second decodable findings array = ambiguous
-            # dual answer, never silently take the first
-            rest = body[i + _:]
-            for j, ch2 in enumerate(rest):
-                if ch2 != "[": continue
-                try: obj2, _2 = dec.raw_decode(rest[j:])
-                except ValueError: continue
-                if isinstance(obj2, list) and any(isinstance(x, dict) and "id" in x for x in obj2):
-                    raise BatchDegenerate("ambiguous_dual_array", "输出含两份判定数组, 拒绝取首份")
-                break
-            return obj
+            if any(isinstance(x, dict) and "id" in x for x in obj):
+                verdict_arrays.append(obj)
+            else:
+                other_arrays.append(obj)
+            i += end
+        else:
+            i += 1
+    if len(verdict_arrays) > 1:
+        raise BatchDegenerate("ambiguous_dual_array",
+                              "输出含两份判定数组, 拒绝取首份")
+    if verdict_arrays:
+        return verdict_arrays[0]
+    if other_arrays:
+        return other_arrays[0]
     low = body.lower()
     if any(w in low for w in _REFUSAL_MARKERS):
         raise BatchDegenerate("refusal_or_tool_ask", body[:200])
@@ -1971,7 +2294,7 @@ _NA_CONCLUSION = re.compile(
     r"不适用(?:于)?(?:本条款|该条款|此条款|本项|该项|本条|响应|投标|"
     r"供应商|承包人|乙方)"
     r"|不适用响应性"
-    r"|无须[^。；]{0,8}响应|不属于[^。；]{0,16}义务"
+    r"|无须[^。；]{0,8}响应|不属于[^。；，,]{0,16}义务"
     r"|(?<!不能)(?<!不得)(?<!不可)(?<!不应)(?<!无法)(?<!未能)"
     r"(?:判定为响应|按响应处理|判定响应)"
     r"|不产生[^。；]{0,10}义务|无须单独"
@@ -1989,11 +2312,11 @@ _DEFECT_STRONG = re.compile(
     r"无法满足|不能满足|无法符合|错误|有误|过期|失效|伪造|虚假|不实|逾期|不足|遗漏|漏报|"
     r"未提交|未缴纳|未盖章|未签字|未达到|达不到|不达标|"
     r"无法核|未找到[^。；]{0,10}(?:承诺|声明|证明|材料|响应)|"
-    r"未见|不完整|未完整")
+    r"未见|不完整|未完整|缺失|缺漏|未附|超出|超过限价|晚于|短于|负偏离")
 # negated-defect spans （未发现冲突/不存在不一致） are compliant
 # conclusions, not defects -- scrub before the defect search (F02)
 _NEGATED_DEFECT = re.compile(
-    r"(?:未发现|不存在|没有|未见|无)[^。；，,]{0,12}?"
+    r"(?:未发现|不存在|没有|未见|无(?![效法]))[^。；，,]{0,12}?"
     r"(?:冲突|不一致|问题|残留|错误|缺陷|遗漏)")
 _VISUAL_ONLY = re.compile(
     r"原件|页面图像|扫描件|扫描页面|纯文本|文本无法|"
@@ -2017,6 +2340,13 @@ def _demote_reason(f, clause_text=""):
         return None
     if re.search(r"不能认定|无法证明|尚不能|并非无须|不是无须|不能证明", reason):
         return None
+    # round31 D: negated-compliant / negated-NA phrasing must never
+    # read as a compliant/NA conclusion (未能满足, 未作实质性响应,
+    # 不能据此判定为响应, 不属于可选项是强制义务, 不适用减免政策仍须缴纳)
+    if re.search(r"未能|未作|难以|无法确认|不能[^。；]{0,12}(?:判定|视为|理解为)|"
+                 r"不得[^。；]{0,12}(?:判定|视为)|不属于可选项|强制义务|"
+                 r"仍须|仍应|应当缴纳|必须缴纳", reason):
+        return None
     # defect words describing the clause itself （文件不一致时的处理原则/
     # 未提供有效证明材料时不予认可） are not bid defects
     # round22 Astra R22-07: the clause-wording scrub must not delete
@@ -2028,7 +2358,7 @@ def _demote_reason(f, clause_text=""):
         r"(?:规定|明确|属于|涉及)[^。；]{0,24}?(?:时|情形|原则|规则)")
     _factual = re.compile(
         r"未提交|未缴纳|未盖章|未签字|未提供|过期|失效|伪造|虚假|"
-        r"缺失|不足|错误|有误|逾期|遗漏|漏报|不满足|未满足")
+        r"缺失|缺少|缺项|不足|错误|有误|逾期|遗漏|漏报|不满足|未满足")
     if any(_factual.search(m.group(0))
            for m in _scrub_re.finditer(reason)):
         return None
@@ -2130,8 +2460,10 @@ def _is_nitpick_partial(finding, clause_text=""):
         return False
     if not (finding.get("evidence") or "").strip():
         return False
-    if re.search(r"拒绝|不执行|不予|无法满足|不承诺",
-                 finding.get("evidence") or ""):
+    if re.search(r"拒绝|不执行|不予|无法满足|不承诺|不接受|不提供|"
+                 r"不支持|无法提供|不能提供|不予接受",
+                 (finding.get("evidence") or "") + " " +
+                 (finding.get("reason") or "")):
         return False
     gaps = finding.get("gap_items") or classify_gap(finding,
                                                     clause_text)
@@ -2187,6 +2519,12 @@ def consolidate_alarms(findings, clauses):
                             "clause_text": clause_of.get(
                                 f.get("id"), {}).get("text", "")})
             continue
+        if f.get("verdict") not in ("响应", "部分响应", "未响应",
+                                    "矛盾", "未找到证据"):
+            demoted.append({**f, "demote_bucket": "grade_verdict_conflict",
+                            "clause_text": clause_of.get(
+                                f.get("id"), {}).get("text", "")})
+            continue
         if f.get("grade") == "P2" or f.get("verdict") == "响应":
             continue
         bucket = _demote_reason(
@@ -2232,9 +2570,10 @@ def consolidate_alarms(findings, clauses):
         # round22 F03/R22-06: bind number to its unit -- 10天/10万元/
         # 10% are different facts and must not create a merge edge.
         out = set()
+        txt = re.sub(r"(?<=\d),(?=\d{3}(?:\D|$))", "", txt or "")
         for sign, num, unit in re.findall(
-                r"(-)?(\d+(?:\.\d+)?)\s*(万元/年|万元|元|%|％|天|日|个月|年|人|名|"
-                r"台|套|份|次|平方米|米/秒|米|分)?", txt or ""):
+                r"(-)?(?<![\d.,])(\d+(?:\.\d+)?)\s*(万元/年|万元|元|%|％|天|日|个月|年|人|名|"
+                r"台|套|份|次|平方米|米/秒|米|分)?", txt):
             if float(num) >= 10 and not re.fullmatch(r"20\d{2}", num):
                 out.add((sign or "") + num + (unit or "").replace("％", "%"))
         return out
@@ -2314,7 +2653,7 @@ def consolidate_alarms(findings, clauses):
             "representative_id": rep.get("id"),
             "grade": "P0" if any(m.get("grade") == "P0" for m in members)
                      else "P1",
-            "verdict": rep.get("verdict"),
+            "verdict": rep.get("verdict"),  # grade-first representative
             "member_ids": [m.get("id") for m in members],
             "members": [{"id": m.get("id"), "grade": m.get("grade"),
                          "verdict": m.get("verdict")} for m in members],
@@ -2370,10 +2709,14 @@ def main():
                     help="不加通用条款清单")
     ap.add_argument("--generic-all", action="store_true",
                     help="通用条款19条全量无条件判定（关闭按招标信号裁剪）")
-    ap.add_argument("--p2-mode", choices=("full", "priority"),
+    ap.add_argument("--p2-mode",
+                    choices=("full", "priority", "deferred"),
                     default="full",
                     help="P2判定负担治理：full全判（默认）；priority"
-                         "高优先全判+余下抽样审计+其余显式deferred")
+                         "高优先全判+余下抽样审计+其余显式deferred；"
+                         "deferred二段判定（先P0/P1、P2全量粗判批"
+                         "低成本判+关键词触发升级P1进报警，"
+                         "零deferred未判）")
     ap.add_argument("--p2-fraction", type=float, default=0.5,
                     help="priority模式P2全判比例（按p2_priority排序）")
     ap.add_argument("--p2-sample-rate", type=float, default=0.10,
@@ -2406,7 +2749,12 @@ def main():
         print("输入近空，拒绝判定（抽取失败/扫描件先OCR）", file=sys.stderr)
         return 2
     if a.clauses:
-        clauses = json.loads(open(a.clauses, encoding="utf-8").read())
+        try:
+            clauses = json.loads(
+                open(a.clauses, encoding="utf-8-sig").read())
+        except (OSError, ValueError) as e:
+            print("--clauses 读取/解析失败: %s" % e, file=sys.stderr)
+            return 2
         if not isinstance(clauses, list) or any(
                 not isinstance(c, dict)
                 or not isinstance(c.get("id"), str)
@@ -2417,6 +2765,10 @@ def main():
             return 2
     else:
         clauses = derive_clauses(tender)
+    if not clauses:
+        print("招标专属条款清单为空，拒绝以通用条款冒充审完"
+              "（招标抽取失败或确无要求须人工确认）", file=sys.stderr)
+        return 2
     if a.no_generic:
         pruning = {"mode": "none", "kept": [], "skipped":
                    [{"id": i, "action": "skip", "reason": "--no-generic"}
@@ -2459,6 +2811,17 @@ def main():
               file=sys.stderr)
         clauses_all = clauses
         clauses = _alarm + _judge_p2
+    elif a.p2_mode == "deferred":
+        # round31 B two-stage: batch plan below already orders
+        # P0/P1 batches before P2 coarse batches; every P2 clause
+        # is judged in stage 2 (none deferred-unjudged), defect
+        # findings escalate by keyword trigger after the guard.
+        clauses_all = clauses
+        _n_p2 = sum(1 for c in clauses if c.get("grade") == "P2")
+        print("[semantic] p2 deferred two-stage: stage1 P0/P1=%d "
+              "stage2 P2=%d coarse-batch=%d deferred-unjudged=0"
+              % (len(clauses) - _n_p2, _n_p2, a.p2_batch),
+              file=sys.stderr)
     else:
         clauses_all = clauses
     for rec in pruning["skipped"] + pruning["downgraded"] + \
@@ -2597,10 +2960,16 @@ def main():
             # partial fabrication: keep verbatim anchors, drop the
             # rest, flag for human spot-check; do not downgrade the
             # anchored problems (round19 multi-evidence guard).
+            # But a 响应 verdict whose supporting segment was
+            # fabricated cannot stand on the remaining anchor.
             f["evidence_raw"] = ev
             f["evidence"] = kept_ev
             f["guard_note"] = ("evidence %d段在原文中不存在已剔除，"
                                "保留%d段逐字锚定" % (n_dropped, n_kept))
+            if f.get("verdict") == "响应" and f["grade"] != "P2":
+                f["verdict_raw"] = f["verdict"]
+                f["verdict"] = "未找到证据"
+                f["guard_note"] += "；响应证据含编造段，降级未找到证据"
         if f.get("verdict") not in valid_verdicts:
             f["guard_note"] = "非法verdict: %s" % f.get("verdict")
             f["verdict"] = "未找到证据"
@@ -2617,14 +2986,17 @@ def main():
             _reason = f.get("reason") or ""
             if (_NA_CONCLUSION.search(_reason)
                     or _COMPLIANT_CONCLUSION.search(_reason)) \
-                    and not _DEFECT_STRONG.search(_reason):
+                    and not _DEFECT_STRONG.search(_reason) \
+                    and not re.search(
+                        r"无法确认|未能|未作|是否|难以|不能[^。；]{0,12}判定",
+                        _reason):
                 f["guard_note"] = ("响应（不适用/已满足结论）无证据摘录，"
                                    "保留响应不报警")
             else:
                 f["guard_note"] = "响应但无有效证据摘录，降级未找到证据"
                 f["verdict_raw"] = f["verdict"]
                 f["verdict"] = "未找到证据"
-        nums = sig_nums(ev + " " + (f.get("reason") or ""))
+        nums = sig_nums(f.get("evidence") or "")
         f["cross_script"] = bool(nums & alarm_nums) if alarms else False
         if f["verdict"] != "响应":
             if f["grade"] == "P2":
@@ -2648,24 +3020,54 @@ def main():
             deep_stats = {"rate_limit_stop": str(e)}
             print("RATE_LIMIT_STOP(deep-recheck): %s" % e,
                   file=sys.stderr)
+        except PoolError as e:
+            deep_stats = {"error": str(e), "complete": False}
+            print("POOL_ERROR(deep-recheck, 首轮结果保留): %s" % e,
+                  file=sys.stderr)
         bad = sum(1 for f in findings if f["verdict"] != "响应"
                   and f["grade"] != "P2")
         noted = sum(1 for f in findings if f["verdict"] != "响应"
                     and f["grade"] == "P2")
     elif a.no_deep_recheck:
         deep_stats = "disabled"
+    # round31 B: deferred mode escalates keyword-triggered P2
+    # defect findings to P1 before consolidation/alarm accounting
+    # (after evidence guard + deep recheck, so verdict/evidence
+    # are final). Other modes keep legacy P2 filtering untouched.
+    p2_escalated_ids = []
+    if a.p2_mode == "deferred" and not rate_limit_stop:
+        p2_escalated_ids = apply_p2_escalation(findings, clauses_all)
+        bad = sum(1 for f in findings if f["verdict"] != "响应"
+                  and f["grade"] != "P2")
+        noted = sum(1 for f in findings if f["verdict"] != "响应"
+                    and f["grade"] == "P2")
+        print("[semantic] p2 escalated %d/%d noted defects"
+              % (len(p2_escalated_ids),
+                 len(p2_escalated_ids) + noted), file=sys.stderr)
     alarm_groups, demoted_alarms = consolidate_alarms(findings, clauses_all)
     summary = {"clauses": len(clauses_all),
                "clauses_judged": len(clauses),
                "p2_mode": a.p2_mode,
                "p2_deferred": len(p2_deferred),
                "p2_deferred_ids": [c["id"] for c in p2_deferred],
+               # round31 B deferred two-stage accounting: stage2
+               # judged count + escalated ids (0/[] in other modes)
+               "p2_stage2_judged": (
+                   sum(1 for f in findings
+                       if f.get("original_grade") == "P2"
+                       or f.get("grade") == "P2")
+                   if a.p2_mode == "deferred" else 0),
+               "p2_escalated": len(p2_escalated_ids),
+               "p2_escalated_ids": p2_escalated_ids,
                "grades": dict(Counter(c.get("grade", "-")
                                       for c in clauses_all)),
                "dispositions": dict(Counter(
                    c.get("disposition", "-") for c in clauses_all)),
                "findings": len(findings),
-               "complete": not missing and not rate_limit_stop,
+               "complete": (not missing and not rate_limit_stop
+                            and not p2_deferred and not dropped
+                            and not (isinstance(deep_stats, dict)
+                                     and deep_stats.get("error"))),
                "rate_limit_stop": rate_limit_stop,
                "missing_ids": missing, "missing_detail": missing_detail,
                "missing_rate": (len(missing) / len(want)) if want else 0,
@@ -2745,8 +3147,10 @@ def main():
     print(json.dumps(summary, ensure_ascii=False))
     if rate_limit_stop:
         return 3
-    return 2 if (bad or missing or extra or dup
-                 or summary["evidence_invalid"]) else 0
+    return 2 if (bad or missing or extra or dup or dropped
+                 or summary["evidence_invalid"]
+                 or (isinstance(deep_stats, dict)
+                     and deep_stats.get("error"))) else 0
 
 
 if __name__ == "__main__":

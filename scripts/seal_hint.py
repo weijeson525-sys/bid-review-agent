@@ -26,6 +26,8 @@ def red_pixels(ppm: Path) -> int:
 def main():
     ap=argparse.ArgumentParser(); ap.add_argument("pdf"); ap.add_argument("txt")
     ap.add_argument("--red-min",type=int,default=200); a=ap.parse_args()
+    if a.red_min <= 0:
+        ap.error("--red-min must be > 0")  # round31 D
     text=read_input(a.txt)
     demand={}
     for m in re.finditer(r"\[\[p\.(\d+)\]\](.*?)(?=\[\[p\.\d+\]\]|\Z)",text,re.S):
@@ -40,6 +42,10 @@ def main():
         if r.returncode!=0:
             print(f"PDF渲染失败（损坏/加密/不存在）: {a.pdf}",file=sys.stderr); return 2
         pages=sorted(Path(td).glob("pg*.ppm"))
+        over=[p for p in demand if p>len(pages)]
+        if over:
+            print(f"签章需求页{sorted(over)}超出PDF页数{len(pages)}，映射错误未核",file=sys.stderr)
+            return 2  # round31 D
         for i,pg in enumerate(pages,1):
             red=red_pixels(pg)
             mark=""

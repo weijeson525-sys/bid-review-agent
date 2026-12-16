@@ -165,8 +165,11 @@ def main():
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("--out-dir", required=True)
     ap.add_argument("--samples", type=int, default=8)
+    # round31 D: range checked after parse
     ap.add_argument("--seed", type=int, default=18)
     a = ap.parse_args()
+    if a.samples < 1:
+        ap.error("--samples must be >= 1")
     os.makedirs(a.out_dir, exist_ok=True)
     all_specs = {}
     for idx, (sid, theme, obj, zone) in enumerate(THEMES[:a.samples]):

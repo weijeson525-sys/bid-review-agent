@@ -30,7 +30,7 @@ import sys
 from _guard import read_input
 
 UNITS = "人|名|台|组|套|件|场|项|个|份|根|只|辆|张|本|册|位|点"
-_CN = {"一": 1, "二": 2, "两": 2, "三": 3, "四": 4, "五": 5, "六": 6,
+_CN = {"零": 0, "〇": 0, "一": 1, "二": 2, "两": 2, "三": 3, "四": 4, "五": 5, "六": 6,
        "七": 7, "八": 8, "九": 9, "十": 10, "壹": 1, "贰": 2, "叁": 3,
        "肆": 4, "伍": 5, "陆": 6, "柒": 7, "捌": 8, "玖": 9, "拾": 10,
        "百": 100, "佰": 100, "千": 1000, "仟": 1000, "万": 10000}
@@ -38,6 +38,8 @@ _CN = {"一": 1, "二": 2, "两": 2, "三": 3, "四": 4, "五": 5, "六": 6,
 
 def num(tok):
     tok = tok.strip()
+    if re.fullmatch(r"\d{1,3}(?:,\d{3})+", tok):
+        return int(tok.replace(",", ""))
     if re.fullmatch(r"\d+", tok):
         return int(tok)
     if tok in _CN:
@@ -46,7 +48,7 @@ def num(tok):
                      r"([一二三四五六七八九壹贰叁肆伍陆柒捌玖]?)", tok)
     if m:
         return _CN.get(m.group(1), 1) * 10 + _CN.get(m.group(2), 0)
-    if re.fullmatch(r"[一二两三四五六七八九十百千万壹贰叁肆伍陆柒捌玖拾佰仟]+", tok):
+    if re.fullmatch(r"[零〇一二两三四五六七八九十百千万壹贰叁肆伍陆柒捌玖拾佰仟]+", tok):
         # round29: 一百二十 / 壹佰贰拾 style numerals
         total, cur = 0, 0
         for ch in tok:
@@ -61,10 +63,10 @@ def num(tok):
     return None
 
 
-NUM = r"(\d+|[一二两三四五六七八九十百千万壹贰叁肆伍陆柒捌玖拾佰仟]{1,6})"
+NUM = r"(\d{1,3}(?:,\d{3})+|\d+|[零〇一二两三四五六七八九十百千万壹贰叁肆伍陆柒捌玖拾佰仟]{1,8})"
 COUNT = NUM + r"\s*(" + UNITS + r")"
 MARKER = re.compile(r"\[\[(p\.\d+|¶\d+|L\d+)\]\]")
-THRESH = re.compile(r"每|不少于|不低于|不得少于|至少|最多|不超过|不得超过|第$|不高于")
+THRESH = re.compile(r"每(?![日周月年季])|不少于|不低于|不得少于|至少|最多|不超过|不得超过|第$|不高于")
 GENERIC = {"人员", "设备", "数量", "人数", "总数", "合计", "总计", "共计",
            "项目", "投标", "工作", "服务", "配置", "配备", "安排", "提供",
            "要求", "其中", "包括", "如下", "分别", "岗位", "团队"}
@@ -108,6 +110,7 @@ def labelled_counts(text, unit=None):
                          and {u, unit} != {"人", "名"}):
             continue
         pre = text[max(0, m.start() - 8):m.start()]
+        pre = re.split(r"[，,；;、]", pre)[-1]
         if THRESH.search(pre):
             continue
         if re.search(r"\d\s*[-~至]\s*$", pre):
@@ -143,12 +146,8 @@ CNTWORD = re.compile(r"([一二两三四五六七八九十]|\d+)\s*(?:个|项|�
 
 def lane_count_sum(lines, sents, al):
     def check(parts, claimed, unit, ev, loc, subtype="count_sum"):
-        seen, uniq = set(), []
-        for lab, v in parts:
-            if (lab, v) in seen:
-                continue
-            seen.add((lab, v))
-            uniq.append((lab, v))
+        uniq = list(parts)  # round31 D: same label+value at two
+        # positions are two real parts, not duplicates
         if len(uniq) >= 2 and sum(v for _, v in uniq) != claimed:
             al.flag(subtype,
                     f"计数复算[{subtype}] 分项[{fmt_parts(uniq)}]{unit} "
@@ -188,7 +187,7 @@ def lane_count_sum(lines, sents, al):
                 # however large the discrepancy (no near-miss gate)
                 if not re.search(r"、|，|；", seg):
                     continue
-                parts = parts[-8:]
+                pass  # round31 D: no 8-part truncation
             sub = ("allocation_sum" if re.search(r"区|厅|楼层|馆|层", seg)
                    and re.search(r"分配|各区|各厅|各楼层", s)
                    else "count_sum")
@@ -229,30 +228,48 @@ def lane_count_sum(lines, sents, al):
             if abs(total - claimed) <= max(4, claimed * 0.35):
                 check(parts, claimed, unit, s, loc)
     # multi-line / table enumeration then 合计 line
-    run = []; _qty_col = None; _qty_unit = ""
+    run = []; _qty_col = None; _qty_unit = ""; _blank = False
+
     for ln in lines:
-        _s = ln.strip()
-        if _s.startswith("|"):
-            _cells = [c.strip() for c in _s.strip("|").split("|")]
+        s = ln.strip()
+        if s == "":
+            _blank = True
+            continue
+        if s.startswith("|"):
+            _cells = [c.strip() for c in s.strip("|").split("|")]
             _qi = next((i for i, c in enumerate(_cells)
                         if re.search(r"人数|数量|名额", c)), None)
             if _qi is not None and any("序号" in c for c in _cells):
+                run = []  # new table header: previous run never carries
                 _qty_col = _qi
                 _qty_unit = "人" if "人数" in _cells[_qi] else ""
-    
-    for ln in lines:
-        s = ln.strip()
+                _blank = False
+                continue
+            if _blank and run:
+                run = []  # blank line + table row = a different table
+                _qty_col = None; _qty_unit = ""
+        _blank = False
         cells = [c.strip() for c in s.strip("|").split("|")] if s.startswith("|") else []
         cm = CLAIM.search(s)
         is_claim = bool(cm and re.search(r"合计|总计|共计|总数|汇总", s[:cm.end()]))
+        _bare = None
+        if not is_claim and run and cells and \
+                re.search(r"合计|总计|共计|总数|汇总", cells[0]):
+            _cand = cells[_qty_col] if _qty_col is not None and \
+                _qty_col < len(cells) else next(
+                    (c for c in cells[1:] if re.fullmatch(NUM, c)), None)
+            if _cand is not None and re.fullmatch(NUM, _cand):
+                _bare = num(_cand)
+                is_claim = True
         if is_claim and run:
-            claimed, unit = num(cm.group(1)), cm.group(2)
+            claimed, unit = (_bare, _qty_unit or "人") if _bare is not None \
+                else (num(cm.group(1)), cm.group(2))
             _ueq = {unit, "名" if unit == "人" else "人" if unit == "名" else unit}
             parts = [(lab, v) for lab, v, u in run if u in _ueq]
             if len(parts) < 2:
                 parts = [(lab, v) for lab, v, u in run if u in _ueq | {""}]
             if claimed is not None and len(parts) >= 2:
-                check(parts[-12:], claimed, unit, s, "?")
+                check(parts, claimed, unit, s, "?")
             run = []
             continue
         item = None
@@ -276,8 +293,6 @@ def lane_count_sum(lines, sents, al):
                 item = (clean_label(m.group(1)), num(m.group(2)), m.group(3))
         if item and item[1] is not None:
             run.append(item)
-        elif s == "":
-            continue
         elif not s.startswith("|"):
             run = []
 
@@ -339,7 +354,9 @@ def lane_ratio_claim(sents, al):
                                    seg[max(0, st - 6):st].strip())
                       or re.search(r"总|团队|全体", lab)]
             vals = [v for _, v, *_ in counts]
-            total = totals[-1] if totals else max(vals)
+            if not totals:
+                continue  # round31 D: max(part) is not a total
+            total = totals[-1]
             # round29: exclude the total record by identity/label, not by
             # value -- a part equal to the total is a real 100% part
             part_c = [(lab, v) for lab, v, *_ in counts
@@ -347,10 +364,15 @@ def lane_ratio_claim(sents, al):
             if not part_c or total <= 0:
                 continue
             subj = s[:pm.start()]
-            matched = [(lab, v) for lab, v in part_c
-                       if len(lab) >= 2 and lab[-4:] in subj or
-                       (len(lab) >= 4 and lab[:4] in subj)]
-            lab, part = (matched or part_c)[-1]
+            scored = []
+            for lab0, v0 in part_c:
+                pos = -1
+                for frag in (lab0, lab0[-4:], lab0[:4]):
+                    if len(frag) >= 2:
+                        pos = max(pos, subj.rfind(frag))
+                scored.append((pos, lab0, v0))
+            scored.sort(key=lambda x: x[0])
+            lab, part = scored[-1][1], scored[-1][2]
             if part > total:
                 al.flag("ratio_claim",
                         f"计数复算[ratio_claim] {lab or '分项'}{part}人 > 总数"
@@ -702,6 +724,7 @@ def _pair_denom(raw):
 def _norm_subject(raw):
     # [2] 不再无条件按“中”或任意属性尾词截断。
     value = clean_label(raw or "")
+    value = re.split(r"并(?:提供|提交|附|出具)|且(?:提供|提交)", value)[0]
     value = re.sub(r"^.*?(?:要求|规定|其中|：|:)", "", value)
     value = re.sub(r"^(?:拟派|本项目)+", "", value)
     value = re.sub(r"^(?:应|须|必须)?(?:具有|持有|具备|拥有)", "", value)
@@ -759,7 +782,11 @@ def extract_ratio_reqs(tender_sents):
             text = clause.group()
             for pm in re.finditer(_PAIR_P, text):
                 before, after = text[:pm.start()], text[pm.end():]
-                lower = bool(re.search(_PAIR_LOW, before) or re.match(r"\s*以上", after))
+                lower = bool(re.search(_PAIR_LOW, before)
+                             or re.match(r"\s*(?:及以上|以上)", after))
+                if re.search(r"(?:不超过|不得超过|不高于|至多|最多)\s*$",
+                             before[-8:]) or re.match(r"\s*(?:及以下|以下)", after):
+                    lower = False  # round31 D: upper bound is not a floor
                 if not lower:
                     continue
                 marker = re.search(r"占比|所占比例|所占份额|比例|份额", before)
@@ -788,8 +815,19 @@ def extract_ratio_reqs(tender_sents):
             pattern = (
                 r"(?P<subject>[\u4e00-\u9fff]{2,24}?)(?:人数)?与"
                 r"(?P<denom>[^，,。；]{1,20}?)之比(?:须|应)?" + _PAIR_LOW +
-                r"\s*(?P<value>\d+(?:\.\d+)?)(?P<percent>\s*[%％])?"
+                r"\s*(?P<value>\d+(?:\.\d+)?)(?P<percent>\s*[%％])?(?!\s*[:：]\s*\d)"
             )
+            for match in re.finditer(
+                    r"([\u4e00-\u9fff]{2,24}?)(?:人数)?与"
+                    r"([^，,。；]{1,20}?)之比(?:须|应)?" + _PAIR_LOW +
+                    r"\s*(\d+(?:\.\d+)?)\s*[:：]\s*(\d+(?:\.\d+)?)", text):
+                a, b = float(match.group(3)), float(match.group(4))
+                if b > 0:
+                    add(row, match.group(1),
+                        a / b * 100 if "总" in match.group(2)
+                        else a / (a + b) * 100, match.group(2),
+                        clause.start() + match.start(3),
+                        clause.start() + match.end())
             for match in re.finditer(pattern, text):
                 value = _pair_number(match.group("value"))
                 if not match.group("percent"):
@@ -922,7 +960,7 @@ def extract_per_unit_reqs(tender_sents):
         r"每\s*(?:个(?=\s*" + _PAIR_N + r"))?"
         r"(?:(?P<base_n>" + _PAIR_N + r")\s*)?"
         r"(?P<base>[\u4e00-\u9fff]{1,16}?)"
-        r"(?:至少|应|须|必须)?(?:配置|配备|安排|设置|投入|配|设)\s*"
+        r"(?:至少|应|须|必须|应当|需){0,3}(?:配置|配备|安排|设置|投入|配|设)\s*"
         r"(?P<qty>" + _PAIR_N + r")\s*"
         r"(?P<unit>人|名|台|套|组|件|辆)"
     )
@@ -1061,7 +1099,7 @@ def _pair_check_ratio(tender_text, bid_text, al):
                 pattern = (
                     re.escape(variant) + r"(?:人员|人数|者)?"
                     r"(?:占比|所占比例|比例|占(?:" + re.escape(denom) + r")?)"
-                    r"\s*(?:为|达)?\s*(?P<pct>" + _PAIR_P + r")"
+                    r"\s*(?:为|达|是|：|:)?\s*(?P<pct>" + _PAIR_P + r")"
                 )
                 for match in re.finditer(pattern, row["text"]):
                     if not _pair_is_fact(row, match.start("pct")):

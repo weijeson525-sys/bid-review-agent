@@ -177,7 +177,8 @@ def drop_reason(cat, kw, line, nxt_line):
             return "评分行"
         if re.search(r"资格要求[（(]如有[）)]|无不良行为记录|"
                      r"列入不良行为记录名单", own) \
-                and not re.search(r"禁止参加|不得参加", own):
+                and not re.search(r"禁止参加|不得参加|禁止|处罚|将被列入|将列入|列入不良行为|"
+                                  r"列入[^。；]{0,24}(?:禁止|不得|处罚)", own):
             return "不良记录碎行"
         if re.search(r"废标后[^。；]{0,24}废标理由|无效质疑|"
                      r"视为放弃质疑|质疑[^。；]{0,24}不予接受|"
@@ -219,7 +220,7 @@ def drop_reason(cat, kw, line, nxt_line):
                      r"允许分包方式履行合同|虚假资质文件|积极扩大联合|"
                      r"组成联合体或者接受分包合同的中|合同份额占到合同总金额|"
                      r"技术参数共\s*\d+\s*项[^。；]{0,16}负偏离扣|"
-                     r"发布废标公告|予以废标|"
+                     r"发布废标公告(?!.*(?:未|不|虚假|串通|不足|逾期))|"
                      r"不存在恶意串通|主要工作业绩[:：]\s*$|确定资质等级", own):
             return "程序/政策/评分碎行"
         if re.match(r"^[一二三四五六七八九十]+、无效投标情形\s*$", own) \
@@ -344,7 +345,7 @@ def _downgrade_guard(cat,kw,t,ctx=''):
     if re.search(r'[★▲][^。；]{0,60}(?:须|应|必须|不得|提供|不低于|不超过|不少于)',t): return True
     if re.search(r'(?:无效投标|投标无效|否决投标|废标)[^。；]{0,20}(?:情形|处理|的|，|。|$)',t) and re.search(r'下列|以下|出现|存在|未|不|虚假|串通',t): return True
     # round29: mixed scoring+redline line （得5分；未达到资格条件的投标文件无效）
-    if re.search(r'投标文件无效|响应文件无效|文件无效|不符合资格|未达到资格|不具备资格|资格审查不合格|按无效|作无效|无效处理',t): return True
+    if re.search(r'予以废标|作废标处理|列入不良行为|投标文件无效|响应文件无效|文件无效|不符合资格|未达到资格|不具备资格|资格审查不合格|按无效|作无效|无效处理',t): return True
     return False
 
 def downgrade_reason(cat, kw, line, prev_line='', nxt_line=''):

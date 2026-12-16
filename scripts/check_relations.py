@@ -141,6 +141,11 @@ def alarms(tender, bid):
         rate = _distinct[0]
     elif _distinct:
         rate_ambiguous = _distinct
+    # round31 D: tender-stated rate conflicting with bid rate = 待核,
+    # never silently take the bid's
+    _tdistinct = sorted({v for v, _ in _tender_rates})
+    if rate is not None and _tdistinct and set(_tdistinct) != {rate}:
+        rate_ambiguous = sorted(set(_tdistinct) | {rate}); rate = None
     if cap is not None:
         tax_alarm = None
         for m in re.finditer(r"(?:投标总价|总报价|报价总价|投标报价|报价合计|总价)[^。；\n]{0,25}?([\d,]+(?:\.\d+)?)\s*(万元|元)", bid):
@@ -175,8 +180,9 @@ def alarms(tender, bid):
     if req:
         parts = {}
         for m in re.finditer(r"([\u4e00-\u9fa5]{1,5}?(?:展厅|厅|区|层|馆|楼|室))[^。；\n]{0,20}?(\d+)\s*" + req[1], bid):
-            if req_obj and req_obj not in m.group(0):
-                continue  # round25: unrelated same-unit objects cannot fill gap
+            if req_obj and req_obj not in m.group(0) and \
+                    req_obj not in bid[m.end():m.end() + 8]:
+                continue  # round25/31: object may follow the quantity
             name = m.group(1)
             if name.startswith(("两", "合并", "合计", "总计", "各", "每")) or "合并" in name:
                 continue

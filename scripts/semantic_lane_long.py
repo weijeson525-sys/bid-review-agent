@@ -252,8 +252,9 @@ def split_units(bid):
             line = line.strip()
             # round28 D: short table rows (序号|有) are evidence too;
             # length filter must not run before table detection.
-            if len(line) < 6 and "|" not in line and "\t" not in line:
-                continue
+            if len(line) < 6 and "|" not in line and "\t" not in line \
+                    and not re.search(r"第\d+项[:：]", line):
+                continue  # round31 D: short checklist rows are evidence
             is_table = ("|" in line or "\t" in line
                         or bool(re.search(r"清单第\d+项|第\d+项[:：]",
                                           line))
@@ -371,6 +372,7 @@ def deep_search(clause_text, bid=None, units=None, topk=3):
 
 _NEGATION_RE = re.compile(
     r"不含|不包括|除外|例外|偏离|未提供|未提交|不承担|不予|"
+    r"不符合|无法满足|未能|不能满足|不满足|未达到|无法提供|"
     r"原则上|中标后|届时|另行确定|以.{0,6}为准")
 
 

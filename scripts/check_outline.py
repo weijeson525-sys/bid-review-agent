@@ -25,7 +25,14 @@ def main():
         # round29: "本文件不含资格证明章节" is a negation mention, not a heading
         neg = re.compile(r"(?:不含|未含|缺少|缺失|没有|无|不是|并非)[^。；]{0,8}" + re.escape(r)
                          + r"|" + re.escape(r) + r"[^。；]{0,10}(?:仅为|只是)[^。；]{0,10}说明")
+        # round31 D: a body mention inside a sentence is not a heading;
+        # heading = short line or line starting (after numbering) with r
+        def _is_heading(l):
+            t = l.strip()
+            t2 = re.sub(r"^(?:第[一二三四五六七八九十\d]+[章节部分]|[一二三四五六七八九十]+、|\d+(?:\.\d+)*[.、]?\s*)", "", t)
+            return t2.startswith(r) or len(t) <= len(r) + 6
         body_occ = [i for i in occ if page_of[i] not in toc_pages and not neg.search(lines[i])
+                    and _is_heading(lines[i])
                     and not (TOC_LINE.search(lines[i].strip()) and len(lines[i].strip()) < len(r) + 12)]
         if not occ:
             print(f"MISSING 目录缺项: {r}"); bad += 1; continue

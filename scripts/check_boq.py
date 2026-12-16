@@ -2,7 +2,7 @@
 """工程量清单清标 v1.7.0: 合计行复算不再误报BAD; 限价口径显式
 --limit-type price|amount (默认单价限价, 填错口径静默漏检是实测教训).
 CSV: 名称,数量,单价,合价[,限价]  Usage: check_boq.py BOQ.csv  Exit 2."""
-import argparse, csv, math, sys
+import argparse, csv, math, re, sys
 def _num(x):
     v = float(str(x).replace(",", ""))
     if not math.isfinite(v):
@@ -16,16 +16,19 @@ def main():
     with open(a.file, encoding="utf-8-sig", newline="") as fh:
         reader = csv.DictReader(fh)
         fields = [f.strip() for f in (reader.fieldnames or [])]
+        reader.fieldnames = fields  # round31 D: normalised headers
         rows = list(reader)
     bad = 0; total = 0.0; declared = None; detail = 0
     if len(fields) != len(set(fields)):
         print(f"BAD 重复表头: {fields}"); bad += 1
     missing = [c for c in ("名称", "数量", "单价", "合价") if c not in fields]
     if missing:
-        print(f"BAD 缺失必需列: {missing} 表头={fields}"); bad += 1
+        print(f"BAD 缺失必需列: {missing} 表头={fields}")
+        return 2  # round31 D: short-circuit, rows cannot be parsed
     for r in rows:
         name = (r.get("名称") or "?").strip()
-        if any(k in name for k in ("合计", "总计", "总价")):
+        if re.fullmatch(r"(?:工程)?(?:合计|总计|总价|投标总价|报价合计)"
+                        r"(?:金额)?[:：]?", name):  # 总价措施项目费 is a detail
             try: declared = _num(r.get("合价", ""))
             except Exception: print(f"BAD 合计行金额不可解析: {r}"); bad += 1
             continue

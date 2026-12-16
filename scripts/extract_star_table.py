@@ -61,7 +61,7 @@ def extract_star(text):
                 kind = "实质条款"
             proof = ",".join(w for w in PROOF if w in body)
             rows.append({"符号": sym, "位置": loc, "类型": kind,
-                         "条款原文": body[:160], "_full": body,
+                         "条款原文": body, "_full": body,  # round31 D: full text
                          "证明材料要求": proof,
                          "响应位置": "", "偏离结论": ""})
     seen, out = set(), []
