@@ -165,7 +165,7 @@ EQUIV = [{"签字", "签章", "盖章", "电子签章", "签字盖章"},
          {"资格要求", "资格"},
          {"失信", "信用名单"}]
 _STOP = "投标人供应商采购人招标文件投标文件应当必须不得可以进行规定要求相关内容"
-PAGE_RE = re.compile(r"p\.(\d+)(?:\s*[-—~至]\s*p?\.?(\d+))?")
+PAGE_RE = re.compile(r"p\.(\d+)(?:\s*[-—~至]\s*p?\.?(\d+))?(?![\d一-鿿])")
 
 
 def _equiv_words(kw):
@@ -212,9 +212,10 @@ def uncovered_hits(hits, report, cats=None, legacy=False):
     for ln in lines:
         m = re.search(r"汇总处置[:：]\s*(\S+)\s*p\.(\d+)\s*[-—~]\s*p?\.(\d+)"
                       # round26 Astra p3F9: 见/ is not a named table
-                      r"[^\n]*已汇总交代[^\n]*见[^\s，。；]{0,16}"
-                      r"(?:表|节|章|附件)", ln)
-        if m and int(m.group(3)) - int(m.group(2)) <= 40:
+                      r"[^\n]*已汇总交代[^\n]*见"
+                      r"(?:[^\s，。；]{1,16}(?:表|节|章|附件)"
+                      r"|(?:表|第)\s*\d+\s*(?:表|节|章)?)", ln)
+        if m and 1 <= int(m.group(3)) - int(m.group(2)) + 1 <= 40:
             summary.append((m.group(1), int(m.group(2)), int(m.group(3))))
     citations = []
     for ln in lines:
@@ -257,7 +258,8 @@ def uncovered_hits(hits, report, cats=None, legacy=False):
                 # representative keyword only: using every keyword of
                 # a clustered hit lets a different keyword on the
                 # citing line swallow a true alarm (01 变更/争议 case)
-                kws = _equiv_words(_keywords(h, cat)[0])
+                _kws = _keywords(h, cat)
+                kws = _equiv_words(_kws[0]) if _kws else set()
                 kw_hit = any(k in ln for k in kws)
                 if cat == "判决动词":
                     hit = kw_hit and overlap >= 4
@@ -349,7 +351,12 @@ def main() -> int:
         elif a == "--categories" and i + 1 < len(argv):
             i += 1
             cats = {c for c in argv[i].split(",") if c}
-        elif not a.startswith("--"):
+        elif a == "--legacy":
+            pass
+        elif a.startswith("--"):
+            print(f"check_coverage 未知参数: {a}", file=sys.stderr)
+            return 2
+        else:
             args.append(a)
         i += 1
     if any(a in ('-h', '--help') for a in sys.argv[1:]):

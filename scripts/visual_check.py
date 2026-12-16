@@ -70,19 +70,32 @@ def read_ppm(path):
     data = Path(path).read_bytes()
     idx, tokens = 0, []
     while len(tokens) < 4:
-        while data[idx:idx + 1].isspace():
+        while idx < len(data) and data[idx:idx + 1].isspace():
             idx += 1
+        if idx >= len(data):
+            raise ValueError(f"PPM头部不完整: {path}")
         if data[idx:idx + 1] == b"#":
-            while data[idx:idx + 1] not in (b"\n", b""):
+            while idx < len(data) and data[idx:idx + 1] not in (b"\n", b""):
                 idx += 1
             continue
         start = idx
-        while not data[idx:idx + 1].isspace():
+        while idx < len(data) and not data[idx:idx + 1].isspace():
             idx += 1
         tokens.append(data[start:idx])
-    idx += 1
-    return int(tokens[1]), int(tokens[2]), data[idx:]
-
+    if tokens[0] != b"P6":
+        raise ValueError(f"PPM魔数非法 {tokens[0]!r}: {path}")
+    # single whitespace separator after maxval; CRLF counts as one
+    if data[idx:idx + 2] == b"\r\n":
+        idx += 2
+    elif idx < len(data):
+        idx += 1
+    w, h, maxval = int(tokens[1]), int(tokens[2]), int(tokens[3])
+    if w <= 0 or h <= 0 or maxval != 255:
+        raise ValueError(f"PPM尺寸/最大通道值非法 {w}x{h} max={maxval}")
+    raster = data[idx:]
+    if len(raster) < w * h * 3:
+        raise ValueError(f"PPM像素数据不足 {len(raster)}<{w*h*3}: {path}")
+    return w, h, raster
 
 def _components(grid, gw, gh):
     blobs, seen = [], bytearray(gw * gh)
@@ -159,12 +172,19 @@ def image_coverage(pdf):
     Falls back to pixel-area heuristic when ppi/page-size unavailable."""
     if not shutil.which("pdfimages"):
         return None
-    page_w = page_h = None
+    page_sizes = {}
     if shutil.which("pdfinfo"):
-        r = subprocess.run(["pdfinfo", pdf], capture_output=True, text=True)
-        m = re.search(r"Page size:\s*([\d.]+) x ([\d.]+) pts", r.stdout)
-        if m:
-            page_w, page_h = float(m.group(1)) / 72, float(m.group(2)) / 72
+        r = subprocess.run(["pdfinfo", "-f", "1", "-l", "100000", pdf],
+                           capture_output=True, text=True)
+        for m in re.finditer(r"Page\s+(\d+) size:\s*([\d.]+) x ([\d.]+) pts",
+                             r.stdout):
+            page_sizes[int(m.group(1))] = (float(m.group(2)) / 72,
+                                           float(m.group(3)) / 72)
+        if not page_sizes:
+            m = re.search(r"Page size:\s*([\d.]+) x ([\d.]+) pts", r.stdout)
+            if m:
+                page_sizes[0] = (float(m.group(1)) / 72,
+                                 float(m.group(2)) / 72)
     r = subprocess.run(["pdfimages", "-list", pdf],
                        capture_output=True, text=True)
     if r.returncode != 0:
@@ -179,8 +199,9 @@ def image_coverage(pdf):
             xppi, yppi = float(p[12]), float(p[13])
         except (ValueError, IndexError):
             continue
-        if page_w and xppi > 0 and yppi > 0:
-            c = (iw / xppi) * (ih / yppi) / (page_w * page_h)
+        _ps = page_sizes.get(pg) or page_sizes.get(0)
+        if _ps and xppi > 0 and yppi > 0:
+            c = (iw / xppi) * (ih / yppi) / (_ps[0] * _ps[1])
         else:
             c = 1.0 if iw * ih >= 800 * 1000 else 0.2
         cov[pg] = min(1.0, cov.get(pg, 0) + c)
@@ -291,6 +312,8 @@ def main():
                     help=" flagged签章页发号池视觉模型复核（显式开关）")
     ap.add_argument("--pool-max", type=int, default=6)
     a = ap.parse_args()
+    if a.pool_max < 1 or a.ocr_max < 1:
+        ap.error("--pool-max/--ocr-max 须为正整数")
     raw_text = read_input(a.txt)
     ptxt = page_texts(raw_text)
     coverage = image_coverage(a.pdf)
@@ -345,8 +368,9 @@ def main():
             risk = cov >= 0.08 and (txt_len < 600 or cov < 0.9)
             if risk or (any_d and cov >= 0.08):
                 ocr_candidates.append((txt_len, i))
-            print("p.%d 章: %s%s 图覆盖%.0f%% 文本%d字%s"
-                  % (i, desc, " 需签章" if any_d else "", cov * 100,
+            print("p.%d 章: %s%s 图覆盖%s 文本%d字%s"
+                  % (i, desc, " 需签章" if any_d else "",
+                     ("%.0f%%" % (cov * 100)) if coverage is not None else "未核",
                      txt_len, "  <-- " + "；".join(marks) if marks else ""))
             flags += [(i, m) for m in marks]
             if marks and any_d:

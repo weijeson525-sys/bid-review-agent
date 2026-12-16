@@ -35,6 +35,20 @@ COMPANY = r"([\u4e00-\u9fa5A-Za-z0-9]{4,30}?(?:有限公司|公司))"
 VAL = r"([^\s,，。；、：:「」“”]{1,14})"
 
 _CN={"零":0,"一":1,"二":2,"两":2,"三":3,"四":4,"五":5,"六":6,"七":7,"八":8,"九":9,"十":10,"壹":1,"贰":2,"叁":3}
+def _cn_num(tok):
+    # round30 D: compound CN numerals (十二/二十四/一百二十), not just single digit
+    if tok in _CN: return _CN[tok]
+    total, last = 0, None
+    for ch in tok:
+        if ch in "十拾":
+            total += (last if last is not None else 1) * 10; last = None
+        elif ch in "百佰":
+            total += (last if last is not None else 1) * 100; last = None
+        elif ch in _CN:
+            last = _CN[ch]
+        else:
+            return None
+    return total + (last or 0)
 def _val_ok(v):
     return bool(re.search(r"\d", v)) or v.endswith(("职称", "级")) or bool(re.match(r"[零一二两三四五六七八九十壹贰叁]+(?:年|个月|月|天|日|小时|份|人|次|套)", v))
 
@@ -42,7 +56,7 @@ def _norm_val(v):
     v = re.sub(r"^(?:原值|原为|原定|所列|原列)", "", v)
     v = re.sub(r"\s+", "", v).translate(str.maketrans("０１２３４５６７８９", "0123456789"))
     v = re.sub(r"^([零一二两三四五六七八九十壹贰叁]+)(年|个月|月|天|日|小时|份|人|次|套)",
-               lambda m: str(_CN.get(m.group(1), m.group(1))) + m.group(2), v)
+               lambda m: str(_cn_num(m.group(1)) if _cn_num(m.group(1)) is not None else m.group(1)) + m.group(2), v)
     m = re.fullmatch(r"(\d+)个月", v)
     if m and int(m.group(1)) % 12 == 0 and int(m.group(1)) > 0:
         v = f"{int(m.group(1))//12}年"
@@ -86,11 +100,14 @@ def _item_from_look(look):
 def alarms(tender, bid):
     out = []
     # --- tax: incl cap vs excl total x rate (or stated incl total) ---
-    cap = None
-    for m in re.finditer(r"(?:最高限价|限价|预算|控制价)[^。；\n]{0,30}?([\d,]+(?:\.\d+)?)\s*(万元|元)", tender):
+    cap = None; _caps = []
+    for m in re.finditer(r"(最高限价|控制价|限价|预算)[^。；\n]{0,30}?([\d,]+(?:\.\d+)?)\s*(万元|元)", tender):
         seg = tender[max(0, m.start()-20):m.end()+20]
         if "含税" in seg:
-            cap = num(m.group(1)) * (1 if m.group(2) == "万元" else 1e-4); break
+            _prio = {"最高限价": 0, "控制价": 0, "限价": 1, "预算": 2}[m.group(1)]
+            _caps.append((_prio, num(m.group(2)) * (1 if m.group(3) == "万元" else 1e-4)))
+    if _caps:
+        cap = min(_caps)[1]  # explicit cap beats budget; ties -> stricter
     # round28 D: first-rate-wins let an unrelated 6% mask the
     # applicable 13%. Prefer a rate bound to 投标/报价/适用 context;
     # distinct unbound rates are explicit 待核, never silent first.
@@ -107,9 +124,20 @@ def alarms(tender, bid):
     _bound = [v for v, ctx in _rates
               if re.search(r"投标|报价|适用|本项目", ctx)]
     _distinct = sorted({v for v, _ in _rates})
-    if len(set(_bound)) == 1:
+    # round30 D s01-2: tender-stated applicable rate must not be masked
+    # by an unrelated bid rate; bound-vs-bound conflict is 待核.
+    _tender_rates = [(float(m.group(1)), tender[max(0, m.start()-16):m.start()])
+                     for m in re.finditer(
+                         r"(?:增值税)?税率[^%\d]{0,8}(\d+(?:\.\d+)?)\s*%", tender)]
+    _tbound = sorted({v for v, ctx in _tender_rates
+                      if re.search(r"适用|本项目|投标|报价", ctx)})
+    if len(_tbound) == 1 and (not _bound or set(_bound) == set(_tbound)):
+        rate = _tbound[0]
+    elif len(_tbound) == 1 and _bound:
+        rate_ambiguous = sorted(set(_tbound) | set(_bound))
+    elif len(set(_bound)) == 1:
         rate = _bound[0]
-    elif len(_distinct) == 1:
+    elif len(_distinct) == 1 and not _tbound:
         rate = _distinct[0]
     elif _distinct:
         rate_ambiguous = _distinct
@@ -120,8 +148,8 @@ def alarms(tender, bid):
             suffix = re.split(r"[。；\n]", bid[m.end():m.end()+15])[0]
             seg = bid[max(0, m.start()-15):m.end()+40]
             val = num(m.group(1)) * (1 if m.group(2) == "万元" else 1e-4)
-            is_excl = "不含税" in suffix or "不含税" in prefix or ("不含税" in seg and "含税" not in prefix and "含税" not in suffix)
-            is_incl = not is_excl and ("含税" in prefix or "含税" in suffix)
+            is_excl = "不含税" in suffix or "不含税" in prefix or "不含税" in m.group(0) or ("不含税" in seg and "含税" not in prefix and "含税" not in suffix)
+            is_incl = not is_excl and ("含税" in prefix or "含税" in suffix or "含税" in m.group(0))
             if is_excl and rate is not None:
                 incl = val * (1 + rate/100)
                 if incl > cap + 1e-9:
@@ -131,8 +159,12 @@ def alarms(tender, bid):
                 tax_alarm = f"TAX 超限价: 含税总价{val}万元 > 含税限价{cap}万元"
                 break
         if tax_alarm: out.append(tax_alarm)
+        elif rate is None and not rate_ambiguous and re.search(
+                r"(?:不含税[^。；\n]{0,20}(?:总价|总报价|报价)|(?:总价|总报价|报价)[^。；\n]{0,10}不含税)", bid):
+            out.append("TAX 税率缺失待核: 含税限价存在且投标总价不含税,"
+                       "未检出适用税率,含税总价未核")
         elif rate_ambiguous and re.search(
-                r"不含税[^。；\n]{0,20}(?:总价|总报价|报价)", bid):
+                r"(?:不含税[^。；\n]{0,20}(?:总价|总报价|报价)|(?:总价|总报价|报价)[^。；\n]{0,10}不含税)", bid):
             out.append(f"TAX 税率不唯一待核: 检出税率{rate_ambiguous}%,"
                        "无法绑定投标总报价适用税率,含税限价未核")
 
@@ -215,7 +247,7 @@ def alarms(tender, bid):
                      [n for o, n in chain[:-1] if n != final_new]
         key = item[-6:] if len(item) > 6 else item
         bid_n = re.sub(r"([零一二两三四五六七八九十壹贰叁]+)(年|个月|月|天|日|小时|份|人|次|套)",
-                       lambda m: str(_CN.get(m.group(1), m.group(1))) + m.group(2), bid)
+                       lambda m: str(_cn_num(m.group(1)) if _cn_num(m.group(1)) is not None else m.group(1)) + m.group(2), bid)
         # round27 rebase fix: _norm_val folds 12个月->1年, so bid side must
         # fold too or old-value hit search misses (U12 regression).
         bid_n = re.sub(r"(\d+)个月",
@@ -226,8 +258,8 @@ def alarms(tender, bid):
         hit_old = next((v for v in dict.fromkeys(superseded) if _hit(v)), None)
         if not hit_old: continue
         new_hits = [m for m in re.finditer(re.escape(key) + r"[^。；\n]{0,25}" + re.escape(final_new), bid_n)]
-        committed = any(not re.search(r"不采用|不执行|拒绝|未采用|不按|并非|不得采用",
-                                      bid[max(0, m.start()-10):m.end()+10]) for m in new_hits)
+        committed = any(not re.search(r"不采用|不予采用|不执行|拒绝|未采用|不按|并非|不得采用",
+                                      bid[max(0, m.start()-30):m.end()+30]) for m in new_hits)
         if committed and not hit_old: continue
         out.append(f"ADDENDUM 补遗覆盖未响应: {item}已改为{final_new},投标仍见旧值{hit_old}" + ("(新旧并存/否定新值,待核)" if new_hits else ""))
 
@@ -340,13 +372,15 @@ def alarms(tender, bid):
             ds = [datetime.date.fromisoformat(x) for x in
                   re.findall(r"\d{4}-\d{2}-\d{2}", a)]
             exp = ds[-2] if len(ds) >= 2 else (ds[0] if ds else None)
-            if exp and any(abs((exp-prev).days) <= 2 for prev in seen_date):
+            _derived = "颁发" in a
+            if exp and any(abs((exp-prev).days) <= 2 and prev_derived != _derived
+                           for prev, prev_derived in seen_date):
                 continue
-            if exp: seen_date.append(exp)
+            if exp: seen_date.append((exp, _derived))
         deduped.append(a)
     return deduped
 
-FORMAL_PREFIXES = ("ADDENDUM", "ALIAS", "TAX", "SCOPE")  # round29: tax/scope promoted, date shadow (duplicate precision)
+FORMAL_PREFIXES = ("ADDENDUM", "ALIAS", "TAX", "SCOPE", "DATE")  # round30: date promoted (fresh 23/24, precision 100%, clean 0/12)
 def main(argv=None):
     argv = list(sys.argv[1:] if argv is None else argv)
     mode = "formal-weak"

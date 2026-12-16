@@ -153,7 +153,7 @@ def _col_regions(lines):
 
 def _col_expand(parent_name,score,block,rtype='col'):
     """parent-child expansion; only when sub-sum == parent score."""
-    text=''.join(_col_clean(l) for l in block)
+    text='；'.join(_col_clean(l) for l in block)  # round30 D: keep line boundaries
     text=re.sub(r'\[\[p\.\d+\]\]','',text)
     text=text.replace(parent_name,'')
     text=re.sub(r'[（(]%s\s*分[）)]'%re.escape(('%g'%score)),'',text)
@@ -228,23 +228,16 @@ def _col_expand(parent_name,score,block,rtype='col'):
             name=re.sub(r'“[^”]*”','',name)
             name=_col_clean(name)[:20]
         if len(name)>=2: cand.append((name,sc))
-    acc=[]
-    for n,s in cand:
-        acc.append((n,s))
-        if abs(sum(x for _,x in acc)-score)<0.01 and len(acc)>=2:
-            return [(f"{parent_name}-{n}" if not n.startswith(parent_name) else n,s) for n,s in acc]
-        if sum(x for _,x in acc)>score+0.01: break
+    # round30 D: prefix-sum==parent must not silently drop later subitems
+    if len(cand)>=2 and abs(sum(s for _,s in cand)-score)<0.01:
+        return [(f"{parent_name}-{n}" if not n.startswith(parent_name) else n,s) for n,s in cand]
     # v. colon subitems: 培训方式及时间：...得2分；培训内容：...得2分；培训目标：...得1分
     cand=[]
     for mm in re.finditer(r'([^：:，。；]{2,14})[：:][^：:]{0,90}?得\s*(\d+(?:\.\d+)?)\s*分',text):
         if not re.search(r'评审|标准|说明|依据|备注',mm.group(1)):
             cand.append((_col_clean(mm.group(1)),float(mm.group(2))))
-    acc=[]
-    for n,s in cand:
-        acc.append((n,s))
-        if abs(sum(x for _,x in acc)-score)<0.01 and len(acc)>=2:
-            return [(f"{parent_name}-{n}",s) for n,s in acc]
-        if sum(x for _,x in acc)>score+0.01: break
+    if len(cand)>=2 and abs(sum(s for _,s in cand)-score)<0.01:
+        return [(f"{parent_name}-{n}",s) for n,s in cand]
     return None
 
 def _parse_column(lines,pages):
@@ -305,7 +298,7 @@ def _parse_column(lines,pages):
                 kind='cat' if re.search(r'^(商务|技术|综合|价格|报价)(部分|标|评审)?$',name) else 'item'
                 if not any(r[0]==j for r in rows): rows.append([j,name,score,kind,'col'])
                 j+=1; continue
-            if m2 and x<=22 and float(m2.group(1))<100:
+            if m2 and x<=22 and 0<float(m2.group(1))<100:
                 # name on previous line(s) at similar x
                 name=''
                 for k in range(j-1,max(a,j-5),-1):
@@ -451,7 +444,7 @@ def _parse_scorecol(lines, pages):
             m = re.match(r'^[（(]?[一二三四五]?[）)]?\s*'
                          r'([\u4e00-\u9fff]{2,8}(?:部分|标|评审|评分))'
                          r'\s*[：:]?\s*[（(](\d+(?:\.\d+)?)\s*分[）)]', s)
-            if m and float(m.group(2)) >= 10:
+            if m and float(m.group(2)) > 0:
                 name = _col_clean(m.group(1))
                 if not any(c['name'] == name
                            and c['score'] == float(m.group(2))
@@ -628,7 +621,7 @@ def _parse_scorecol(lines, pages):
     for it in items:
         if len(by_name[it['name']]) > 1:
             seen_name[it['name']] = seen_name.get(it['name'], 0) + 1
-            it['name'] = it['name'] + '一二三四'[seen_name[it['name']] - 1]
+            it['name'] = it['name'] + ('一二三四五六七八九十'[seen_name[it['name']] - 1] if seen_name[it['name']] <= 10 else str(seen_name[it['name']]))
     uniq = []
     for it in items:
         if any(u['name'] == it['name'] and u['score'] == it['score']
@@ -935,7 +928,10 @@ def _parse_midcol(lines, pages):
 
 
 
+PARSE_ERRORS = []
+
 def extract(text):
+    PARSE_ERRORS.clear()
     raw_lines = text.splitlines()
     lines = [MARKER.sub("", ln).translate(str.maketrans(
         "０１２３４５６７８９．", "0123456789.")) for ln in raw_lines]
@@ -1071,7 +1067,7 @@ def extract(text):
                 name = re.sub(r"^其中", "", name)
                 if not re.search(r"共|总|满", name):
                     add_cat(name, float(score), i)
-            continue
+            # round30 D: no continue -- rest of line may carry items
         # weight category: 技术部分的权重占 50%
         wm = re.search(r"([一-鿿]{2,10}?)(?:的)?权重占\s*(\d+(?:\.\d+)?)\s*%",
                        s)
@@ -1099,7 +1095,7 @@ def extract(text):
         # item+tier parens together; handle each, skip tiers.
         if i in region:
             parens = list(re.finditer(
-                r"[（(]\s*(?:满分\s*)?(?:\d+(?:\.\d+)?\s*[-~]\s*)?"
+                r"[（(]\s*(?:满分\s*)?(?:(\d+(?:\.\d+)?)\s*[-~]\s*)?"
                 r"(\d+(?:\.\d+)?)\s*分\s*[）)]", s))
             split_m = re.search(
                 r"[（(]\s*(?:满分\s*)?(\d+(?:\.\d+)?)\s*[；;]?\s*$", s)
@@ -1108,7 +1104,11 @@ def extract(text):
                                               min(i + 4, len(lines)))):
                 parens.append(split_m)
             for pm in parens:
-                score = float(pm.group(1))
+                # round30 D: inverted range (25-13分) is not a score
+                if pm.re.groups >= 2 and pm.group(1) and \
+                        float(pm.group(1)) > float(pm.group(2)):
+                    continue
+                score = float(pm.group(pm.re.groups))
                 # round23 S08: 本包适用上限明示时不得取区间上限
                 _ap = re.search(r"(?:本包|本标段|本项目)[^。；]{0,12}?"
                                 r"(?:仅适用|适用|上限为?|取)\s*"
@@ -1265,8 +1265,7 @@ def extract(text):
     dedup_cats = []
     for c in sorted(cats, key=lambda c: -len(c["name"])):
         if any(c["score"] == d["score"] and
-               (c["name"] in d["name"] or d["name"] in c["name"]
-                or c["name"][:2] == d["name"][:2])
+               (c["name"] in d["name"] or d["name"] in c["name"])
                for d in dedup_cats):
             continue
         dedup_cats.append(c)
@@ -1294,7 +1293,8 @@ def extract(text):
     # legacy lane does not, or when it is strictly finer at same sum.
     try:
         col_cats, col_items = _parse_column(lines, pages)
-    except Exception:
+    except Exception as _e:  # round30 D: parse failure != no match
+        PARSE_ERRORS.append("column:" + type(_e).__name__)
         col_cats, col_items = [], []
     col_sum = sum(i["score"] for i in col_items)
     leaf_sum = sum(i["score"] for i in leaves)
@@ -1327,7 +1327,7 @@ def extract(text):
         m = re.match(r'^\s*\d+[、.]\s*([\u4e00-\u9fff]{3,20})'
                      r'[（(](\d+(?:\.\d+)?)\s*[-~～]\s*'
                      r'(\d+(?:\.\d+)?)\s*分[）)]', ln.strip())
-        if m and i in region:
+        if m and i in region and float(m.group(2)) <= float(m.group(3)):
             range_items.append({'page': pages[i],
                                 'name': _col_clean(m.group(1)),
                                 'score': float(m.group(3)),
@@ -1355,7 +1355,8 @@ def extract(text):
             leaves = cand
     try:
         sc_cats, sc_items = _parse_scorecol(lines, pages)
-    except Exception:
+    except Exception as _e:  # round30 D: parse failure != no match
+        PARSE_ERRORS.append("scorecol:" + type(_e).__name__)
         sc_cats, sc_items = [], []
     sc_sum = sum(i['score'] for i in sc_items)
     leaf_sum = sum(i['score'] for i in leaves)
@@ -1374,7 +1375,8 @@ def extract(text):
     # round16: middle/left-column lane, same selection guard
     try:
         mid_cats, mid_items = _parse_midcol(lines, pages)
-    except Exception:
+    except Exception as _e:  # round30 D: parse failure != no match
+        PARSE_ERRORS.append("midcol:" + type(_e).__name__)
         mid_cats, mid_items = [], []
     mid_sum = sum(i['score'] for i in mid_items)
     leaf_sum = sum(i['score'] for i in leaves)
@@ -1654,8 +1656,8 @@ def gate(anchors, cats, items):
                     or not math.isfinite(v) or v <= 0:
                 fails.append(f"{label}分值非法{x.get('name')}={v!r}")
     for a in anchors:
-        if not isinstance(a[2], (int, float)) or not math.isfinite(a[2]) \
-                or a[2] <= 0:
+        if type(a[2]) is bool or not isinstance(a[2], (int, float)) \
+                or not math.isfinite(a[2]) or a[2] <= 0:
             fails.append(f"锚点非法{a[2]!r}")
     anchor_vals = sorted({a[2] for a in anchors})
     if len(anchor_vals) > 1:
@@ -1690,7 +1692,7 @@ def gate(anchors, cats, items):
         # round23 S12: NFKC+零宽剥离作身份; 零宽本身另报异常
         return unicodedata.normalize(
             "NFKC", re.sub(r"[\u200b-\u200f\ufeff]", "", name))
-    if any(re.search(r"[\u200b-\u200f\ufeff]", i["name"]) for i in items):
+    if any(re.search(r"[\u200b-\u200f\ufeff]", i["name"]) for i in cats + items):
         fails.append("行名含零宽字符，须人工核")
     by_name = {}
     for i in items:
@@ -1717,16 +1719,23 @@ def main():
     a = ap.parse_args()
     text = read_input(a.tender, min_chars=20)
     anchors, cats, items = extract(text)
-    total = min((a[2] for a in anchors),
-                key=lambda v: abs(v - 100)) if anchors else 100.0
     cat_sum = sum(c["score"] for c in cats)
     item_sum = sum(i["score"] for i in items)
-    print("锚点: %s" % (anchors or "无（默认总分100）"))
+    if anchors:
+        total = min((a[2] for a in anchors), key=lambda v: abs(v - 100))
+        total_note = ""
+    elif len(cats) >= 2 and abs(cat_sum - item_sum) < 0.01 and cat_sum >= 50:
+        total = cat_sum; total_note = "（双合计自锚推定，无独立总分锚点）"
+    else:
+        total = 100.0; total_note = "（无锚点，100为假设）"
+    print("锚点: %s" % (anchors or "无"))
     for c in cats:
         print("类别 p.%s %s %g分" % (c["page"], c["name"], c["score"]))
     for i in items:
         print("条目 p.%s %s %g分" % (i["page"], i["name"], i["score"]))
-    print("类别合计 %g / 条目合计 %g / 总分 %g" % (cat_sum, item_sum, total))
+    print("类别合计 %g / 条目合计 %g / 总分 %g%s" % (cat_sum, item_sum, total, total_note))
+    if PARSE_ERRORS:
+        print("⚠️ 解析车道失败（非无匹配）: %s" % PARSE_ERRORS)
     final, reason = gate(anchors, cats, items)
     if final:
         print("定稿门: 锚点+双合计+行名全过 -> 定稿候选（行名仍须人工抽查）")

@@ -138,13 +138,15 @@ def _load_styles(z, names):
 
 def _run_visible(run, para_style=None) -> bool:
     rpr = run.find(f"{{{W}}}rPr")
-    if _vanish_on(rpr):
+    _v = _vanish_on(rpr)
+    if _v:
         return False
-    if rpr is not None:
+    # explicit vanish=0 overrides style inheritance (s08a-1/2)
+    if _v is None and rpr is not None:
         rs = rpr.find(f"{{{W}}}rStyle")
         if rs is not None and _STYLE_VANISH.get(rs.get(f"{{{W}}}val")):
             return False
-    if para_style and _STYLE_VANISH.get(para_style):
+    if _v is None and para_style and _STYLE_VANISH.get(para_style):
         return False
     if rpr is None:
         return True
@@ -168,7 +170,10 @@ def _para_text(para, hidden_counter):
         if ps is not None:
             pstyle = ps.get(f"{{{W}}}val")
     for run in para.iter(f"{{{W}}}r"):
-        t = "".join(x.text or "" for x in run.iter(f"{{{W}}}t"))
+        t = "".join((x.text or "") if x.tag == f"{{{W}}}t"
+                    else "\t" if x.tag == f"{{{W}}}tab"
+                    else "\n" if x.tag in (f"{{{W}}}br", f"{{{W}}}cr")
+                    else "" for x in run.iter())
         _del = "".join(x.text or "" for x in run.iter(f"{{{W}}}delText"))
         if _del:
             parts.append(f"[[修订删除:{_del}]]")  # round27 不静默丢
@@ -340,7 +345,9 @@ def _xlsx_sheets(path: Path):
                         v = c.find(f"{{{S}}}v")
                         is_el = c.find(f"{{{S}}}is")
                         if t == "s" and v is not None and v.text is not None:
-                            val = shared[int(v.text)]
+                            val = (shared[int(v.text)] if v.text.strip().lstrip("-").isdigit()
+                       and 0 <= int(v.text) < len(shared)
+                       else "[[共享字符串索引非法:%s]]" % v.text)
                         elif is_el is not None:
                             val = "".join(x.text or ""
                                           for x in is_el.iter(f"{{{S}}}t"))
@@ -459,7 +466,11 @@ def extract_zip(path: Path, depth=0) -> Result:
                     out.append(f"[[文件:{name}]]\n{res.text}")
                     warn += res.warn
                     hard = hard or res.hard_fail
-                    member_body = re.sub(r"\[\[[^\]]+\]\]", "", res.text).strip()
+                    member_body = re.sub(r"\[\[[^\]]+\]\]", "", res.text)
+                    member_body = re.sub(
+                        r"(共\d+/\d+页文本<20字[^\n]*|图片\d+张、OLE嵌入对象"
+                        r"\d+个未读[^\n]*|隐藏/白字\d+段共\d+字已剔除[^\n]*)",
+                        "", member_body).strip()
                     if len(member_body) < 20:
                         warn.append(f"ZIP-MEMBER-EMPTY {path}: {name} "
                                     f"抽取文本<20字，单独未核（不被合并正文稀释）")
@@ -505,8 +516,7 @@ def extract_any(path: Path, depth=0) -> Result:
     fn = EXTRACTORS.get(suffix)
     real = sniff(path)
     warn = []
-    if real and real != suffix and not (suffix == ".zip" and real in
-                                        (".docx", ".xlsx")):
+    if real and real != suffix:
         warn.append(f"TYPE {path}: 扩展名{suffix or '(无)'}与实型{real}"
                     "不符，按实型抽取")
         suffix, fn = real, EXTRACTORS[real]
@@ -572,8 +582,13 @@ def main() -> int:
             continue
         if args.outdir:
             out = Path(args.outdir) / (path.stem + ".txt")
-            out.parent.mkdir(parents=True, exist_ok=True)
-            out.write_text(res.text, encoding="utf-8")
+            try:
+                out.parent.mkdir(parents=True, exist_ok=True)
+                out.write_text(res.text, encoding="utf-8")
+            except OSError as e:
+                print(f"FAIL {path}: 写出失败 {out}: {e}", file=sys.stderr)
+                failed = True
+                continue
             print(f"OK {path} -> {out} ({len(body)} chars)")
         else:
             print(res.text)

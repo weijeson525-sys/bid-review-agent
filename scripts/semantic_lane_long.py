@@ -328,7 +328,11 @@ def deep_search(clause_text, bid=None, units=None, topk=3):
             in_clause = {w for w in g if w in clause_text}
             if any(w in u["text"] for w in g if w not in in_clause):
                 syn_hits += 1
-        score = overlap + 8 * min(len(matched_canon), 2) + 2 * syn_hits
+        _unit_canon = {sig_variants[v] for v in matched
+                       if not re.fullmatch(r"[\d,.]+", v)}
+        score = (overlap + 8 * min(len(_unit_canon), 2)
+                 + 2 * min(len(matched_canon - _unit_canon), 2)
+                 + 2 * syn_hits)
         if u["kind"] in ("table", "attachment") and overlap >= 3:
             score += 2
         # round28 D: a bare number (60) matching a different unit
@@ -370,6 +374,27 @@ _NEGATION_RE = re.compile(
     r"原则上|中标后|届时|另行确定|以.{0,6}为准")
 
 
+_UNIT_FAMILY = {"天": "天", "日": "天", "人": "人", "名": "人",
+                "万元": "元", "元": "元", "%": "%", "％": "%",
+                "年": "月", "个月": "月", "月": "月", "小时": "小时",
+                "分钟": "小时", "份": "份", "组": "组", "台": "台",
+                "套": "套", "次": "次", "个": "个", "项": "项"}
+
+
+def _num_unit_pairs(text):
+    out = set()
+    for v, u in re.findall(
+            r"(?<![\d.])(\d+(?:\.\d+)?)\s*"
+            r"(万元|元|天|日|人|名|年|个月|月|小时|分钟|份|组|台|套|次|个|项|%|％)",
+            text or ""):
+        val = float(v)
+        if u == "万元": val *= 10000
+        elif u == "年": val *= 12
+        elif u == "分钟": val /= 60
+        out.add((val, _UNIT_FAMILY.get(u, u)))
+    return out
+
+
 def counter_evidence(clause_text, units, support_texts, topk=2):
     """Units about the same subject that may contradict a flip:
     high term overlap but a different significant number, or
@@ -378,6 +403,7 @@ def counter_evidence(clause_text, units, support_texts, topk=2):
     q_bg = _content_bigrams(clause_text)
     clause_canons = {c for c in numeric_variants(clause_text).values()
                      if c >= 5}
+    clause_units = _num_unit_pairs(clause_text)
     out = []
     for u in units:
         if u["text"] in support_texts:
@@ -394,9 +420,16 @@ def counter_evidence(clause_text, units, support_texts, topk=2):
         # missed 九十日 entirely. numeric_variants covers 万元/CN/% .
         unit_nums = {c for c in numeric_variants(u["text"]).values()
                      if c >= 5}
-        diff_num = bool(clause_canons and unit_nums
-                        and not (unit_nums & clause_canons)
-                        and any(n >= 5 for n in unit_nums))
+        # round30 D: 60天 vs 60人 is a conflict, not a match --
+        # same value different unit family, or same family diff value
+        unit_pairs = _num_unit_pairs(u["text"])
+        unit_conflict = any(
+            (v == cv and fam != cfam) or (fam == cfam and v != cv)
+            for v, fam in unit_pairs for cv, cfam in clause_units
+            if v >= 5 and cv >= 5)
+        diff_num = unit_conflict or bool(
+            clause_canons and unit_nums
+            and not (unit_nums & clause_canons))
         negation = bool(_NEGATION_RE.search(u["text"]))
         if diff_num or negation:
             out.append({"text": u["text"], "volume": u["volume"],
@@ -458,6 +491,9 @@ def _required_deadline(clause_text, tender):
 
 
 def _risk_hit(ev):
+    if re.search(r"(?:并非|不是|不能认定|不得认定)未(?:被)?"
+                 r"(?:撤销|吊销|注销|作废|失效)", ev or ""):
+        return _RISK_CUE.search(ev)  # double negation = risk stands
     scrubbed = re.sub(
         r"未被(?:撤销|吊销|注销|作废)|未(?:撤销|吊销|注销|作废|失效)|"
         r"无(?:撤销|失效)|不存在失效情形|未被暂停", "", ev or "")
@@ -508,17 +544,19 @@ def validity_guard(clause_text, evidence, reason, tender=""):
     if start is not None and deadline is not None and start > deadline:
         return "FAIL", "生效/颁发%s晚于截止%s" % (start, deadline)
     expiry = None
+    _expiries = set()
     for pat in (r"有效期(?:限)?至\s*(20\d{2}[^，。；]{0,14})",
                 r"有效至\s*(20\d{2}[^，。；]{0,14})",
                 r"届满(?:日|日期)?(?:为|：|:)?\s*(20\d{2}[^，。；]{0,14})",
                 r"有效截止(?:日|日期)?(?:为|：|:)?\s*"
                 r"(20\d{2}[^，。；]{0,14})"):
-        m = re.search(pat, ev)
-        if m:
-            ds = _parse_dates(m.group(1))
-            if ds:
-                expiry = ds[0]
-                break
+        for m in re.finditer(pat, ev):
+            _expiries.update(_parse_dates(m.group(1)))
+    if len(_expiries) > 1 and deadline is not None and \
+            min(_expiries) < deadline <= max(_expiries):
+        return "UNKNOWN", "多个届满日冲突%s" % sorted(_expiries)
+    if _expiries:
+        expiry = min(_expiries)
     if expiry is not None:
         if deadline is None:
             return "UNKNOWN", "有届满日%s但要求基准日不明" % expiry
@@ -642,16 +680,21 @@ def addendum_guard(clause_text, evidence, tender=""):
         # this change (sent + clause segment sharing its terms), not
         # the whole clause -- another duty's 不少于 must not flip a
         # 不超过 obligation to ge.
-        _segs_c = [x for x in re.split(r"[；;。\n]", clause_text)
+        _segs_c = [x for x in re.split(r"[；;。\n，、]", clause_text)
                    if x.strip()]
         _sb = _content_bigrams(sent)
-        _bound_c = [x for x in _segs_c
-                    if len(_sb & _content_bigrams(x)) >= 2]
+        _scored = [(len(_sb & _content_bigrams(x)), x) for x in _segs_c]
+        _best = max((n for n, _ in _scored), default=0)
+        _bound_c = [x for n, x in _scored if n == _best and n >= 2]
         ctx = sent + "；".join(_bound_c)
-        if _GE_DIRECTION.search(ctx) and not _LE_DIRECTION.search(ctx):
-            direction = "ge"
-        elif _LE_DIRECTION.search(ctx) and not _GE_DIRECTION.search(ctx):
+        _ge = bool(_GE_DIRECTION.search(ctx))
+        _le_exp = bool(re.search(r"不超过|不高于|至多|上限|限价|天内|小时内", ctx))
+        if _ge and not _le_exp:
+            direction = "ge"  # explicit 不少于 beats domain 时限 (s07b-1)
+        elif _le_exp and not _ge:
             direction = "le"
+        elif _ge and _le_exp:
+            direction = "unknown"
         elif re.search(r"质保|保修", ctx):
             direction = "ge"
         elif unit in ("小时", "天", "年", "个月", "月", "万元", "%"):
@@ -833,7 +876,8 @@ def deep_recheck(findings, clauses, bid, call_pool=None,
         stats["calls"] += 1
         stats["prompt_chars"] += len(prompt)
         accepted, audit = base.audit_batch(
-            raw if isinstance(raw, list) else [],
+            raw if isinstance(raw, list)
+            else base.parse_json_array(raw or ""),
             [c for _f, c, _, _ in batch])
         by_id = {f["id"]: f for f in accepted}
         stats["rejudge_missing"] += len(audit.get("missing_ids", []))
@@ -952,8 +996,10 @@ def judge_batch_chunked_long(tender, bid, clauses, chunk_chars=CHUNK_CHARS,
             if hid in seen:
                 continue
             h = picked[hid]
-            if total + len(h["text"]) > EXCERPT_CAP and ordered:
-                continue
+            if total + len(h["text"]) > EXCERPT_CAP:
+                if ordered:
+                    continue
+                h = dict(h, text=h["text"][:EXCERPT_CAP])  # cap applies to first too
             seen.add(hid); ordered.append(h); total += len(h["text"])
     _omitted = sorted({h for hits in rmap.values() for h in hits} - seen)
     rmap = {cid: [h for h in hits if h in seen]
@@ -969,7 +1015,9 @@ def judge_batch_chunked_long(tender, bid, clauses, chunk_chars=CHUNK_CHARS,
             _rmaps.update(_rm); _shapes.append(_shape)
         _merged = _merge_raws(_raws)
         return (json.dumps(_merged, ensure_ascii=False), _secs,
-                _rmaps, _pcs[0] if _pcs else 0, '+'.join(str(x) for x in _shapes))
+                _rmaps, _pcs[0] if _pcs else 0, {'incomplete': any(isinstance(x, dict) and x.get('incomplete')
+                                for x in _shapes),
+              'sub_shapes': _shapes})
     excerpt = "\n\n".join(
         "[%s%s]\n%s" % (h["id"],
                         (" " + h["volume"]) if h.get("volume") else "",
@@ -1006,7 +1054,9 @@ def judge_batch_chunked_long(tender, bid, clauses, chunk_chars=CHUNK_CHARS,
             _rmaps.update(_rm); _shapes.append(_shape)
         _merged = _merge_raws(_raws)
         return (json.dumps(_merged, ensure_ascii=False), _secs,
-                _rmaps, _pcs[0], '+'.join(str(x) for x in _shapes))
+                _rmaps, _pcs[0], {'incomplete': any(isinstance(x, dict) and x.get('incomplete')
+                                for x in _shapes),
+              'sub_shapes': _shapes})
     _truncated = len(prompt) > 19500
     if _truncated:
         # round27: 保头保尾(协议尾部在末尾), 中段截断并明示

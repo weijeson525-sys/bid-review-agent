@@ -9,6 +9,7 @@ Usage: dedup_check.py A.txt B.txt [--threshold 0.5]
 Exit 2 when any pair is at/above threshold.
 """
 import argparse
+import math
 import re
 import sys
 from pathlib import Path
@@ -28,11 +29,17 @@ def paragraphs(text: str) -> list[tuple[str, str]]:
             out.append((buf_loc, s))
         buf.clear()
     for line in text.splitlines():
-        m = MARKER.search(line)
-        if m:
-            flush()
-            loc = m.group(1)
-            line = MARKER.sub("", line)
+        # round30 D: split at every marker, keep segment locations
+        _parts = MARKER.split(line)
+        if len(_parts) > 1:
+            if _parts[0].strip():
+                if not buf: buf_loc = loc
+                buf.append(re.sub(r"\s+", "", _parts[0]))
+            for _i in range(1, len(_parts), 2):
+                flush(); loc = _parts[_i]; buf_loc = loc
+                _seg = re.sub(r"\s+", "", _parts[_i + 1])
+                if _seg: buf.append(_seg)
+            continue
         s = re.sub(r"\s+", "", line)
         if not s:
             flush()
@@ -56,6 +63,8 @@ def main() -> int:
     ap.add_argument("b")
     ap.add_argument("--threshold", type=float, default=0.5)
     args = ap.parse_args()
+    if not math.isfinite(args.threshold) or not 0 <= args.threshold <= 1:
+        ap.error("--threshold 须为[0,1]有限数值")
     pa = paragraphs(read_input(args.a))
     pb = paragraphs(read_input(args.b))
     sb = [(loc, s, shingles(s)) for loc, s in pb]

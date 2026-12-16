@@ -36,35 +36,35 @@ CONTRA = [re.compile(r"以[^，。；]{2,20}为准"),
 def units_of(text):
     """Return (unit_label, {int: text}). Mixed coordinate systems:
     keep first-seen label's units, later other-label units get offset
-    keys instead of overwriting (round27)."""
+    keys instead of overwriting (round27). Round30 D: a line carrying
+    several markers is split at each marker, never silently merged
+    into the first coordinate."""
     label, units, cur, buf = None, {}, None, []
+    def flush():
+        if cur is not None:
+            units[cur] = units.get(cur, "") + ("\n" if cur in units else "") + "\n".join(buf)
     for line in text.splitlines():
-        m = MARKER.search(line)
-        num = None
-        if m:
-            if m.group(2):
-                _lab, num = "p.", int(m.group(2))
-            elif m.group(3):
-                _lab, num = "¶", int(m.group(3))
-            elif m.group(4):
-                _lab, num = "L", int(m.group(4))
-            else:
-                _lab = None
-            if _lab:
-                if label is None:
-                    label = _lab
-                elif _lab != label:
-                    num += 1000000  # 异坐标不覆盖, 排序在后
-        if num is not None:
-            if cur is not None:
-                units[cur] = units.get(cur, "") + ("\n" if cur in units else "") + "\n".join(buf)
-            cur, buf = num, [MARKER.sub("", line).strip()]
-        else:
-            buf.append(line)
-    if cur is not None:
-        units[cur] = units.get(cur, "") + ("\n" if cur in units else "") + "\n".join(buf)
+        parts = MARKER.split(line)
+        # split groups: text, full, pnum, paranum, Lnum, text, ...
+        if len(parts) == 1:
+            buf.append(line); continue
+        if parts[0].strip():
+            buf.append(parts[0].strip())
+        for i in range(1, len(parts), 5):
+            _full, _p, _para, _l = parts[i:i+4]
+            seg = parts[i+4] if i + 4 < len(parts) else ""
+            if _p: _lab, num = "p.", int(_p)
+            elif _para: _lab, num = "¶", int(_para)
+            elif _l: _lab, num = "L", int(_l)
+            else: _lab, num = None, None  # 表: marker, no coordinate
+            if num is None:
+                if seg.strip(): buf.append(seg.strip())
+                continue
+            if label is None: label = _lab
+            elif _lab != label: num += 1000000
+            flush(); cur, buf = num, [seg.strip()]
+    flush()
     return label or "p.", units
-
 
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__)
@@ -96,7 +96,7 @@ def main() -> int:
     chapters, occurrences = {}, Counter()
     occ_list = []
     for u in sorted(units):
-        if toc_unit is not None and label == "p." and u <= toc_unit:
+        if toc_unit is not None and u <= toc_unit:
             continue
         for line in units[u].splitlines():
             m = HEADING.match(line.strip().strip("|").strip())
@@ -106,7 +106,7 @@ def main() -> int:
                 occurrences[key] += 1
     # DOCX TOC: >=3 chapter headings clustered within 15 paragraphs are
     # table-of-contents entries, not chapter starts; drop those firsts.
-    if label == "¶" and len(occ_list) >= 3:
+    if label in ("¶", "L") and len(occ_list) >= 3:
         starts = [u for _, u in occ_list]
         drop = set()
         run = [0]
@@ -158,23 +158,30 @@ def main() -> int:
         for a, b in re.findall(r"p\.(\d+)\s*[-—~]\s*p?\.?(\d+)", report):
             if int(b) - int(a) <= 200:
                 cited.update(range(int(a), int(b) + 1))
+    elif label == "L":
+        cited = set(int(x) for x in re.findall(r"(?<![A-Za-z])L(\d+)", report))
+        for a, b in re.findall(r"(?<![A-Za-z])L(\d+)\s*[-—~]\s*L?(\d+)", report):
+            if int(b) - int(a) <= 2000:
+                cited.update(range(int(a), int(b) + 1))
     else:
         cited = set(int(x) for x in re.findall(r"¶(\d+)", report))
     uncited = []
     for i, (title, start) in enumerate(ordered):
         end = max(start, ordered[i + 1][1] - 1) if i + 1 < len(ordered) else maxu
-        span = range(start, end + 1)
+        # round30 D: density over units that actually exist, not the
+        # integer interval (sparse/mixed coordinates fabricated spans)
+        span = [u for u in units if start <= u <= end]
         hits = [u for u in span if u in cited]
         flag = ""
         if args.report and not hits and end - start >= 0:  # round27 短章也查
             flag = f" ⚠️ 报告未引用本章任何{unit_name}"
             uncited.append(title)
-        elif args.report and end - start + 1 >= 10 and \
-                len(hits) / (end - start + 1) < 0.1:
+        elif args.report and len(span) >= 10 and \
+                len(hits) / len(span) < 0.1:
             flag = " ⚠️ 本章引用密度<10%，疑似整章跳过"
             uncited.append(title)
         out.append(f"- {title}：{label}{start}-{label}{end}"
-                   f"（{end-start+1} {unit_name}）报告引用 {len(hits)} "
+                   f"（{len(span)} {unit_name}）报告引用 {len(hits)} "
                    f"{unit_name}{flag}")
     if not ordered:
         out.append("⚠️ 0 章节识别：清点护栏对本文件失效（分章形式未认/"

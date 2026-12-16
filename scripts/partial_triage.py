@@ -13,7 +13,7 @@ from collections import Counter
 
 GAP_AXES = {
     "numeric": r"\d|%|％|数量|数值|参数|比例|金额|单价|合计",
-    "date": r"日期|期限|有效期|届满|截止|天|日|年|月|工期|时限",
+    "date": r"日期|期限|有效期|届满|截止|\d+\s*(天|日|年|月)|工期|时限|年月|年月日",
     "material": r"材料|证书|证明|附件|报告|复印件|原件|清单|名单",
     "redline": r"废标|无效|资格|★|▲|保证金|签章|盖章|密封|联合体|分包|控股|失信",
     "process": r"程序|流程|记录|确认|协调|管理|安排|衔接|界面|流转|登记|共同|责任主体|具体措施|处理要求|考虑",
@@ -47,8 +47,10 @@ def _axes(text):
 
 
 def _is_partial(finding):
-    verdict = _text(finding.get("verdict", ""))
-    return "部分" in verdict or verdict in PARTIAL_MARKERS
+    verdict = _text(finding.get("verdict", "")).strip()
+    if verdict.startswith(("非部分", "不部分", "非属部分")):
+        return False
+    return verdict in PARTIAL_MARKERS or verdict.startswith("部分")
 
 
 def _contains_refusal(text):
@@ -85,6 +87,12 @@ def classify_gap(finding, clause_text):
                 merged = [a for a in merged if a != "vague"]
             gap["content_types"] = merged or ["vague"]
             out.append(gap)
+        # round30 D: existing gap_items must not swallow reason gaps
+        _seen = {_text(g.get("text", "")) for g in out}
+        _probe = dict(finding); _probe.pop("gap_items", None)
+        for g in classify_gap(_probe, clause_text):
+            if g["text"] not in _seen:
+                out.append(g); _seen.add(g["text"])
         return out
 
     grade = _text(finding.get("grade", ""))
@@ -483,7 +491,7 @@ def _merge_groups(retained):
             # reasons (jac<1.0), require a shared specific gap axis.
             def _spec_axes(item):
                 axes = set()
-                for gap in item.get("gap_items") or []:
+                for gap in classify_gap(item, ""):
                     if isinstance(gap, dict):
                         axes.update(gap.get("content_types") or [])
                 return axes & {"numeric", "date", "material", "redline"}
@@ -528,9 +536,10 @@ def triage_all(findings, clauses):
         if not isinstance(item, dict) or "id" not in item:
             continue
         text = _text(item.get("text", ""))
-        clause_map[item["id"]] = (
-            clause_map[item["id"]] + "；" + text
-            if item["id"] in clause_map else text)
+        _cid = str(item["id"])
+        clause_map[_cid] = (
+            clause_map[_cid] + "；" + text
+            if _cid in clause_map else text)
 
     retained = []
     advisory = []
@@ -553,7 +562,7 @@ def triage_all(findings, clauses):
             continue
 
         partial_total += 1
-        clause_text = clause_map.get(finding.get("id"), "")
+        clause_text = clause_map.get(str(finding.get("id")), "")
         result = triage_partial(finding, clause_text)
 
         finding["_triage"] = result
@@ -587,7 +596,9 @@ def triage_all(findings, clauses):
         "merge_groups": len(groups),
         "merge_members": merge_members,
         "burden_reduction": (
-            partial_advisory / partial_total
+            min(1.0, (partial_advisory + sum(
+                len(g["member_ids"]) - 1 for g in groups))
+                / partial_total)
             if partial_total else 0.0
         ),
     }

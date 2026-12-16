@@ -108,6 +108,17 @@ def sample_keys(sample):
     return keys
 
 
+def _key_items(keys):
+    """(base_kind, value) pairs: sha/file_sha and quote/text aliases
+    share one namespace both directions (round30 D s06-1)."""
+    seen, out = set(), []
+    for kind, val in keys.items():
+        base = kind.replace("_alt", "")
+        if (base, val) not in seen:
+            seen.add((base, val)); out.append((base, val))
+    return out
+
+
 def _shingles(text, k=8):
     t = normalize_text(text)
     if len(t) < k:
@@ -122,7 +133,7 @@ def overlap_report(new_samples, prior_samples,
     prior_by_key = {}
     prior_shingles = []
     for p in prior_samples:
-        for kind, val in sample_keys(p).items():
+        for kind, val in _key_items(sample_keys(p)):
             prior_by_key.setdefault((kind, val), []).append(p.get("id"))
         text = p.get("quote") or p.get("text")
         prior_shingles.append((p.get("id"),
@@ -133,7 +144,7 @@ def overlap_report(new_samples, prior_samples,
         if not ({"sha", "quote_hash"} & set(keys)):
             unkeyed.append(s.get("id"))
         hit_via = {}
-        for kind, val in keys.items():
+        for kind, val in _key_items(keys):
             for pid in prior_by_key.get((kind, val), []):
                 if pid != s.get("id") or kind != "id":
                     hit_via.setdefault(pid, []).append(kind)
@@ -143,7 +154,7 @@ def overlap_report(new_samples, prior_samples,
             exact.append({"new_id": s.get("id"), "prior_id": pid,
                           "via": sorted(set(vias))})
         text = s.get("quote") or s.get("text")
-        if text and not hit_via:
+        if text:  # near independent of exact (s06-2)
             sh = _shingles(text)
             for pid, psh in prior_shingles:
                 if not sh or not psh:
@@ -203,9 +214,8 @@ def dual_ledger(entries):
             continue
         if purpose == "verification":
             clash = []
-            for kind, val in keys.items():
-                _base = kind.replace("_alt", "")
-                for _k in {kind, _base}:
+            for kind, val in _key_items(keys):
+                for _k in {kind}:
                     if (_k, val) in tuning_keys:
                         clash.append({"via": kind,
                                       "tuning_id": tuning_keys[(_k, val)]})
@@ -224,7 +234,7 @@ def dual_ledger(entries):
                 # round22 R22-12: downgraded entry still propagates
                 # its identity/burned state into the indexes
                 prior_tuning_samples.append(e)
-                for kind, val in keys.items():
+                for kind, val in _key_items(keys):
                     tuning_keys.setdefault((kind, val), e.get("id"))
                     if e.get("burned"):
                         burned_keys[(kind, val)] = e.get("id")
@@ -235,18 +245,18 @@ def dual_ledger(entries):
                 # counted in the fresh-verification rate pre-review
                 suspects.append({"id": e.get("id"),
                                  "near": rep["near_suspects"]})
-                for kind, val in keys.items():
+                for kind, val in _key_items(keys):
                     consumed_keys.setdefault((kind, val), e.get("id"))
                 continue
             books["verification"].append(e)
-            for kind, val in keys.items():
+            for kind, val in _key_items(keys):
                 consumed_keys.setdefault((kind, val), e.get("id"))
                 if e.get("burned"):
                     burned_keys[(kind, val)] = e.get("id")
         else:
             books["tuning"].append(e)
             prior_tuning_samples.append(e)
-            for kind, val in keys.items():
+            for kind, val in _key_items(keys):
                 tuning_keys.setdefault((kind, val), e.get("id"))
 
     def rate(rows):
@@ -279,6 +289,9 @@ def wilson(k, n, z=1.96):
 
 def difficulty_score(mine):
     feats = mine.get("features") or []
+    if not isinstance(feats, list) or \
+            not all(isinstance(f, str) for f in feats):
+        raise ValueError("features 须为字符串数组")
     unknown = [f for f in feats if f not in FEATURE_WEIGHTS]
     score = sum(FEATURE_WEIGHTS.get(f, 0) for f in feats)
     return score, unknown
@@ -288,7 +301,7 @@ def predicted_band(mine):
     """声明难度优先 (declared: hard/calibrated/easy/ceiling),
     否则特征分映射: >=4 过难, 2-3 校准, 1 偏易, <=0 天花板倾向。"""
     d = mine.get("declared_band") or mine.get("declared")
-    if d in {b[0] for b in BANDS}:
+    if isinstance(d, str) and d in {b[0] for b in BANDS}:
         return d
     score, _ = difficulty_score(mine)
     if score >= 4:
@@ -317,7 +330,10 @@ def band_report(mines):
                 type(m.get("enhanced")) is not bool:
             return {"ok": False, "error":
                     f"{m.get('id')}: bare/enhanced 须为 JSON bool"}
-        _, unk = difficulty_score(m)
+        try:
+            _, unk = difficulty_score(m)
+        except ValueError as exc:
+            return {"ok": False, "error": f"{m.get('id')}: {exc}"}
         unknown_feats.update(unk)
         groups[predicted_band(m)].append(m)
     bands, ceiling_n = {}, 0
@@ -385,22 +401,36 @@ def validate_batches(batches):
             errors.append({"batch_id": bid, "kind": "bad_purpose",
                            "detail": f"purpose={b.get('purpose')!r}"})
         total, valid = b.get("n_total"), b.get("n_valid")
-        if not isinstance(total, int) or not isinstance(valid, int) \
+        if type(total) is not int or type(valid) is not int \
                 or total <= 0 or not 0 <= valid <= total:
             errors.append({"batch_id": bid, "kind": "bad_counts",
                            "detail": f"n_total={total} n_valid={valid}"})
             continue
         invalid = b.get("n_invalid", total - valid)
+        if type(invalid) is not int or invalid < 0:
+            errors.append({"batch_id": bid, "kind": "bad_counts",
+                           "detail": f"n_invalid={invalid!r}"})
+            continue
         if valid + invalid != total:
             errors.append({"batch_id": bid, "kind": "counts_mismatch",
                            "detail": f"valid{valid}+invalid{invalid}"
                                      f"!=total{total}"})
         excl = b.get("excluded")
+        if isinstance(excl, dict) and not all(
+                type(v) is int and v >= 0 for v in excl.values()):
+            errors.append({"batch_id": bid, "kind": "bad_counts",
+                           "detail": "excluded 计数须为非负整数"})
+            excl = None
         if isinstance(excl, dict) and sum(excl.values()) != invalid:
             warnings.append({"batch_id": bid, "kind": "excluded_mismatch",
                              "detail": f"排除原因合计{sum(excl.values())}"
                                        f"!=无效数{invalid}, 须交代差额"})
         strata = b.get("strata")
+        if isinstance(strata, dict) and not all(
+                type(v) is int and v >= 0 for v in strata.values()):
+            errors.append({"batch_id": bid, "kind": "bad_counts",
+                           "detail": "strata 计数须为非负整数"})
+            strata = None
         if isinstance(strata, dict) and sum(strata.values()) != total:
             errors.append({"batch_id": bid, "kind": "strata_mismatch",
                            "detail": f"分层合计{sum(strata.values())}"
@@ -442,8 +472,12 @@ def validate_batches(batches):
 
 
 def _load(path, key):
-    with open(path, encoding="utf-8") as f:
-        d = json.load(f)
+    try:
+        with open(path, encoding="utf-8") as f:
+            d = json.load(f)
+    except (OSError, ValueError) as exc:
+        print(f"eval_ledger 输入错误 {path}: {exc}", file=sys.stderr)
+        sys.exit(2)
     rows = d.get(key) if isinstance(d, dict) else d
     if not isinstance(rows, list) or not rows:
         print(f"eval_ledger 输入为空或缺 {key} 列表: {path}",

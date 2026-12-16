@@ -98,6 +98,8 @@ def main() -> int:
     try:
         with open(sys.argv[1], encoding="utf-8") as f:
             d = json.load(f)
+        if not isinstance(d, dict):
+            raise ValueError("顶层须为JSON对象")
         alert = d.get("harmful_alert_rate", 0.05)
         alert_b = d.get("harmful_alert_rate_b", alert)
         for v, nm in ((alert, "harmful_alert_rate"),
@@ -105,6 +107,14 @@ def main() -> int:
             if type(v) not in (int, float) or not 0 <= v <= 1:
                 raise ValueError(f"{nm} 须为[0,1]数值")
         if "mines" in d:
+            if not isinstance(d["mines"], list) or \
+                    not all(isinstance(m, dict) for m in d["mines"]):
+                raise ValueError("mines 须为对象数组")
+            for m in d["mines"]:
+                for _f in ("file", "cluster", "group", "subtype"):
+                    if m.get(_f) is not None and \
+                            not (isinstance(m[_f], str) and m[_f].strip()):
+                        raise ValueError(f"{_f} 须为非空字符串 {m.get('id')}")
             _validate_ids([m.get("id") for m in d["mines"]], "mines")
             rows = []
             for m in d["mines"]:
@@ -117,11 +127,21 @@ def main() -> int:
         else:
             all_ids = list(d.get("all", []))
             _validate_ids(all_ids, "all")
+            _validate_ids(list(d.get("bare", [])), "bare")
+            _validate_ids(list(d.get("enhanced", [])), "enhanced")
             bare, enh = set(d.get("bare", [])), set(d.get("enhanced", []))
             unknown = (bare | enh) - set(all_ids)
             if unknown:
                 raise ValueError(f"未知ID(不在all中): {sorted(unknown)}")
             clusters = d.get("clusters", {})
+            if not isinstance(clusters, dict):
+                raise ValueError("clusters 须为对象")
+            _unk_c = set(clusters) - set(all_ids)
+            if _unk_c:
+                raise ValueError(f"clusters 未知ID: {sorted(_unk_c)}")
+            if any(not (isinstance(v, str) and v.strip())
+                   for v in clusters.values()):
+                raise ValueError("簇标识须为非空字符串")
             rows = [(i, i in bare, i in enh, clusters.get(i))
                     for i in all_ids]
     except (ValueError, TypeError, KeyError, OSError) as exc:

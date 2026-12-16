@@ -56,10 +56,15 @@ def probe_text(text):
         dup = 1 - len(set(lines)) / len(lines)
         if dup > 0.3:
             flags.append(f"B 重复行占比{dup:.0%}, 疑似复读退化")
+    _claims = [int(x) for x in re.findall(
+        r"(?:问题总数|共发现问题|问题合计)\s*[:：]?\s*(\d+)\s*(?:条|项|个)", body)]
     m = re.search(r"(?:问题总数|共发现问题|问题合计)\s*[:：]?\s*(\d+)\s*(?:条|项|个)", body)
     items = len(re.findall(r"(?m)^\s*(?:\d+[.、)]|[-*]\s|问题\s*\d+)", body))
-    if m and abs(int(m.group(1)) - items) > 2:
-        flags.append(f"B 计数不符: 声称{m.group(1)} 枚举{items} (首行冻结嫌疑)")
+    for _claim in _claims:
+        if abs(_claim - items) > 2:
+            flags.append(f"B 计数不符: 声称{_claim} 枚举{items} (首行冻结嫌疑)")
+    if len(set(_claims)) > 1:
+        flags.append(f"B 总数声明互相矛盾: {_claims}")
     nonempty = [ln.strip() for ln in body.splitlines() if ln.strip()]
     if len(nonempty) >= 2:
         def counts(ln):
@@ -81,7 +86,7 @@ def probe_text(text):
 # JSON structural characters and clause ids, >=12 chars remain.
 _SEG_SPLIT = re.compile(r"[\n。；;]")
 _JSON_STRUCT = re.compile(r'[{}\[\]",:]|"(?:id|verdict|evidence|reason)"'
-                          r'|\b(?:G|T|C)\d{1,4}\b')
+                          r'|\b(?:G|T|C)\d+\b')
 
 
 def _substantive_segments(text):
@@ -223,9 +228,11 @@ def batch_census(raw_findings, expected_ids):
             by_id[fid] = f
     missing = [i for i in expected if i not in by_id]
     extra = [i for i in got_ids if i not in want]
-    dup = sorted({i for i in got_ids if got_ids.count(i) > 1},
+    from collections import Counter as _Counter
+    dup = sorted({i for i, c in _Counter(got_ids).items() if c > 1},
                  key=lambda x: str(x))
-    equal = (not missing and not extra and not dup and dropped == 0
+    equal = (bool(expected) and bool(flat) and not missing
+             and not extra and not dup and dropped == 0
              and len(flat) == len(expected))
     if not flat:
         kind = "empty_return"
@@ -263,16 +270,39 @@ def batch_flags(census):
 
 
 def main() -> int:
-    args = [a for a in sys.argv[1:] if not a.startswith("--")]
-    expect = None
+    args, expect = [], None
     token_cap = completion_tokens = None
-    for a in sys.argv[1:]:
-        if a.startswith("--expect-ids="):
-            expect = [x for x in a.split("=", 1)[1].split(",") if x]
-        elif a.startswith("--token-cap="):
-            token_cap = int(a.split("=", 1)[1])
-        elif a.startswith("--completion-tokens="):
-            completion_tokens = int(a.split("=", 1)[1])
+    _argv = sys.argv[1:]
+    _i = 0
+    while _i < len(_argv):
+        a = _argv[_i]
+        _name, _eq, _val = a.partition("=")
+        if _name in ("--expect-ids", "--token-cap", "--completion-tokens"):
+            if not _eq:
+                _i += 1
+                if _i >= len(_argv):
+                    print(f"degenerate_probe 参数缺值: {_name}", file=sys.stderr)
+                    return 2
+                _val = _argv[_i]
+            try:
+                if _name == "--expect-ids":
+                    expect = [x for x in _val.split(",") if x]
+                    if not expect:
+                        raise ValueError("expect-ids 为空")
+                elif _name == "--token-cap":
+                    token_cap = int(_val)
+                else:
+                    completion_tokens = int(_val)
+            except ValueError as exc:
+                print(f"degenerate_probe 参数非法 {_name}={_val}: {exc}",
+                      file=sys.stderr)
+                return 2
+        elif a.startswith("--"):
+            print(f"degenerate_probe 未知参数: {a}", file=sys.stderr)
+            return 2
+        else:
+            args.append(a)
+        _i += 1
     if not args:
         print(__doc__)
         return 2
@@ -283,7 +313,14 @@ def main() -> int:
     flags += shape["flags"]
     if expect is not None:
         try:
-            obj = json.loads(text)
+            def _no_dup(pairs):
+                _o = {}
+                for _k, _v in pairs:
+                    if _k in _o:
+                        raise ValueError(f"JSON重复键 {_k}")
+                    _o[_k] = _v
+                return _o
+            obj = json.loads(text, object_pairs_hook=_no_dup)
             findings = obj.get("findings") if isinstance(obj, dict) else obj
             if not isinstance(findings, list):
                 raise ValueError("not a findings list")
