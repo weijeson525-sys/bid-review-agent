@@ -23,7 +23,7 @@ DATE_RE = re.compile(
     r"(?<![\w-])(20\d{2})\s*[年\-/.]\s*(\d{1,2})\s*[月\-/.]\s*(\d{1,2})\s*日?")
 MARKER = re.compile(r"\[\[(p\.\d+|¶\d+|L\d+)\]\]")
 KINDS = [
-    ("有效期至", ["有效期至", "有效期限", "到期", "届满", "失效"]),
+    ("有效期至", ["有效期至", "有效期限", "有效期", "到期", "届满", "失效"]),
     ("截止/开标", ["投标截止", "递交截止", "开标", "截止时间", "截止日期",
                    "澄清", "提问", "答疑", "异议"]),
     ("签发/落款", ["签发", "发证", "落款", "签署日期", "签订日期"]),
@@ -37,8 +37,11 @@ def main() -> int:
     ap.add_argument("--deadline", help="投标截止日 YYYY-MM-DD")
     ap.add_argument("--since", help="业绩/资格起始日 YYYY-MM-DD")
     args = ap.parse_args()
-    deadline = date.fromisoformat(args.deadline) if args.deadline else None
-    since = date.fromisoformat(args.since) if args.since else None
+    try:
+        deadline = date.fromisoformat(args.deadline) if args.deadline else None
+        since = date.fromisoformat(args.since) if args.since else None
+    except ValueError as e:
+        ap.error(f"日期参数不合法（须 YYYY-MM-DD 且真实存在）: {e}")
     risks = 0
     loc = "?"
     # 标题常与日期分行，表格里甚至在日期下一行（真实招标实测：
@@ -57,7 +60,12 @@ def main() -> int:
                 risks += 1
                 continue
             ctx = " ".join(lines[max(0, idx - 3):idx + 3])
-            kind = next((k for k, words in KINDS if any(w in ctx for w in words)), "其他")
+            # round29: same-line label wins over neighbouring lines (a
+            # 有效期 line next to a 截止 line must stay 有效期至); context
+            # is only a fallback when the line itself carries no label
+            kind = next((k for k, words in KINDS if any(w in line for w in words)),
+                        next((k for k, words in KINDS
+                              if any(w in ctx for w in words)), "其他"))
             flag = ""
             if deadline and kind == "有效期至" and dt < deadline:
                 flag = f"  <-- RISK 有效期早于投标截止 {deadline}"

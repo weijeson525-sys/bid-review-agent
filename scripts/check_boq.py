@@ -13,8 +13,16 @@ def main():
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("file"); ap.add_argument("--limit-type", choices=["price", "amount"], default="price")
     a = ap.parse_args(); read_input(a.file, 10)
-    rows = list(csv.DictReader(open(a.file, encoding="utf-8-sig")))
-    bad = 0; total = 0.0; declared = None
+    with open(a.file, encoding="utf-8-sig", newline="") as fh:
+        reader = csv.DictReader(fh)
+        fields = [f.strip() for f in (reader.fieldnames or [])]
+        rows = list(reader)
+    bad = 0; total = 0.0; declared = None; detail = 0
+    if len(fields) != len(set(fields)):
+        print(f"BAD 重复表头: {fields}"); bad += 1
+    missing = [c for c in ("名称", "数量", "单价", "合价") if c not in fields]
+    if missing:
+        print(f"BAD 缺失必需列: {missing} 表头={fields}"); bad += 1
     for r in rows:
         name = (r.get("名称") or "?").strip()
         if any(k in name for k in ("合计", "总计", "总价")):
@@ -26,7 +34,7 @@ def main():
             amt = _num(r["合价"])
         except Exception:
             print(f"BAD 行数据不可解析: {name} {r}"); bad += 1; continue
-        total += amt
+        total += amt; detail += 1
         if price <= 0: print(f"RISK 零/负价: {name} 单价 {price}"); bad += 1
         if qty <= 0: print(f"RISK 零/负量: {name} 数量 {qty}"); bad += 1
         if abs(qty * price - amt) > 0.01:
@@ -39,6 +47,8 @@ def main():
             if cmpv > limv: print(f"RISK 超限价({a.limit_type}): {name} {cmpv} > 限价 {limv}"); bad += 1
     if declared is not None and abs(declared - total) > 0.01:
         print(f"RISK 合计行不符: 分项和 {total:,.2f} != 合计行 {declared:,.2f}"); bad += 1
+    if detail == 0:
+        print("BAD 无有效明细行（空清单/仅合计行），拒绝报平安"); bad += 1
     print(f"rows {len(rows)} total {total:,.2f} declared {declared} issues {bad}")
     return 2 if bad else 0
 if __name__ == "__main__": sys.exit(main())

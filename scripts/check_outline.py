@@ -22,7 +22,10 @@ def main():
     bad = 0
     for r in req:
         occ = [i for i, l in enumerate(lines) if r in l]
-        body_occ = [i for i in occ if page_of[i] not in toc_pages
+        # round29: "本文件不含资格证明章节" is a negation mention, not a heading
+        neg = re.compile(r"(?:不含|未含|缺少|缺失|没有|无|不是|并非)[^。；]{0,8}" + re.escape(r)
+                         + r"|" + re.escape(r) + r"[^。；]{0,10}(?:仅为|只是)[^。；]{0,10}说明")
+        body_occ = [i for i in occ if page_of[i] not in toc_pages and not neg.search(lines[i])
                     and not (TOC_LINE.search(lines[i].strip()) and len(lines[i].strip()) < len(r) + 12)]
         if not occ:
             print(f"MISSING 目录缺项: {r}"); bad += 1; continue

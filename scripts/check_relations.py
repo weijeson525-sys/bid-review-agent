@@ -331,9 +331,22 @@ def alarms(tender, bid):
                 how = f"颁发{issue}+{yrs}年届满{expiry}"
         if expiry and expiry < dl and expiry not in expiries:
             out.append(f"DATE 证书届满早于截止: {how} < 投标截止{dl}")
-    return out
+    # round29 candidate: stated-expiry and derived-expiry alarms for the
+    # same cert (expiry dates within 2 days, same deadline) are one
+    # finding, not two. Keep the first (stated) alarm.
+    deduped, seen_date = [], []
+    for a in out:
+        if a.startswith("DATE"):
+            ds = [datetime.date.fromisoformat(x) for x in
+                  re.findall(r"\d{4}-\d{2}-\d{2}", a)]
+            exp = ds[-2] if len(ds) >= 2 else (ds[0] if ds else None)
+            if exp and any(abs((exp-prev).days) <= 2 for prev in seen_date):
+                continue
+            if exp: seen_date.append(exp)
+        deduped.append(a)
+    return deduped
 
-FORMAL_PREFIXES = ("ADDENDUM", "ALIAS")  # round28: weak types promoted
+FORMAL_PREFIXES = ("ADDENDUM", "ALIAS", "TAX", "SCOPE")  # round29: tax/scope promoted, date shadow (duplicate precision)
 def main(argv=None):
     argv = list(sys.argv[1:] if argv is None else argv)
     mode = "formal-weak"

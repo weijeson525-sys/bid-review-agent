@@ -67,15 +67,23 @@ def main() -> int:
             upper_pos = sum(len(x) + 1 for x in lines[lo:idx]) + um.start()
             cands = [(abs(m.start() - upper_pos),
                       float(m.group(1).replace(",", ""))
-                      * (10000 if m.group(2) == "万元" else 1))
+                      * (10000 if m.group(2) == "万元" else 1),
+                      bool(re.search(r"(?:小写|报价|总价|金额|合计)[^0-9]{0,8}$",
+                                     window[max(0, m.start() - 16):m.start()])))
                      for m in NUM_RE.finditer(window)]
-            nums = [n for _, n in cands]
+            nums = [n for _, n, _ in cands]
             status = ""
             # Nearest numeric amount pairs with the uppercase one; an
             # unrelated matching amount elsewhere in the window must
             # not mask a mismatch (audit).
             if cands:
                 nearest = min(cands)[1]
+                # round29: an explicitly labelled amount (小写报价200元) that
+                # disagrees cannot be masked by a nearer unlabelled match
+                labelled_bad = [n for _, n, lab in cands
+                                if lab and abs(n - upper) > 0.01]
+                if labelled_bad:
+                    nearest = labelled_bad[0]
                 if abs(nearest - upper) > 0.01:
                     status = (f"  <-- RISK 大小写不一致 最近小写={nearest:,.2f}"
                               f" 窗口小写={nums}")

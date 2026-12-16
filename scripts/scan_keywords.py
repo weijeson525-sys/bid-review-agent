@@ -192,8 +192,12 @@ def drop_reason(cat, kw, line, nxt_line):
                 or re.match(r"^附件\s*\d+[:：][^。；]{2,20}偏离表", own) \
                 or re.search(r"资格要求\s+以本文件[^。；]{0,20}为准", own):
             return "标题目录"
-        if re.search(r"偏离表列出的偏离外|正偏离项目不作扣分|"
-                     r"履约保证金不予退还的情况", own):
+        if re.search(r"偏离表列出的偏离外|正偏离项目不作扣分", own):
+            return "偏离表说明"
+        # round29: heading phrase alone is form noise, but a line stating
+        # actual forfeiture conditions/consequences is a contract risk hit
+        if "履约保证金不予退还的情况" in own and not re.search(
+                r"没收|扣除|未按|逾期|违约|不退还|转为|抵扣", own):
             return "偏离表说明"
         if re.search(r"采购人在政府采购活动中应当合理确定", own):
             return "政策背景"
@@ -339,6 +343,8 @@ def _downgrade_guard(cat,kw,t,ctx=''):
     if re.search(r'(?:投标人|供应商)(?:应|须(?!知)|必须|不得)[^。；]{0,40}(?:提供|提交|具备|参加|分包|转包|串通|行贿)',t): return True
     if re.search(r'[★▲][^。；]{0,60}(?:须|应|必须|不得|提供|不低于|不超过|不少于)',t): return True
     if re.search(r'(?:无效投标|投标无效|否决投标|废标)[^。；]{0,20}(?:情形|处理|的|，|。|$)',t) and re.search(r'下列|以下|出现|存在|未|不|虚假|串通',t): return True
+    # round29: mixed scoring+redline line （得5分；未达到资格条件的投标文件无效）
+    if re.search(r'投标文件无效|响应文件无效|文件无效|不符合资格|未达到资格|不具备资格|资格审查不合格|按无效|作无效|无效处理',t): return True
     return False
 
 def downgrade_reason(cat, kw, line, prev_line='', nxt_line=''):
@@ -477,6 +483,15 @@ def scan(text: str, raw_mode: bool = False) -> list[dict]:
                     eff_cat, dg_reason = DOWNGRADE_CATEGORY, reasons[0]
                     downgraded[dg_reason] = \
                         downgraded.get(dg_reason, 0) + 1
+            _stripped = line.strip()
+            if len(_stripped) > 1000:
+                # round29: keep the snippet around the keyword, not line head
+                _pos = min((p for p in (_stripped.find(w) for w in matched)
+                            if p >= 0), default=0)
+                _lo = max(0, _pos - 400)
+                _snippet = ("…" if _lo else "") + _stripped[_lo:_lo + 1000]
+            else:
+                _snippet = _stripped
             hit = {
                 "id": f"H{len(hits)+1:04d}",
                 "category": eff_cat,
@@ -484,7 +499,7 @@ def scan(text: str, raw_mode: bool = False) -> list[dict]:
                 "keywords": matched,
                 "location": location,
                 "line": i + 1,
-                "text": line.strip()[:1000],
+                "text": _snippet,
                 "_full_norm": _norm(line),
                 "context_prev": prev.strip()[:200],
                 "context_next": nxt.strip()[:200],

@@ -24,7 +24,12 @@ def collect2(lines, pat):
         m = MARKER.search(l)
         if m: loc = m.group(1)
         for mm in re.finditer(pat, l):
-            out.append((mm.group(1), mm.group(2), loc, l.strip()[:80]))
+            # round29: evidence window around the match; line-head
+            # truncation must not feed classification
+            _s = l.strip()
+            _lo = max(0, mm.start() - 40)
+            out.append((mm.group(1), mm.group(2), loc,
+                        _s[_lo:mm.end() + 20]))
     return out
 
 
@@ -47,8 +52,8 @@ def main():
     _merged = []
     for _l in lines:  # round27: 总价标签与金额换行
         if _merged and re.search(r"(?:投标总报价|投标总价|总报价|投标报价|总价)[^\d]{0,6}[:：]\s*$", _merged[-1]) \
-           and re.match(r"\s*\d[\d,]*(?:\.\d+)?\s*(?:万元|元)", _l):
-            _merged[-1] += _l.strip()
+           and re.match(r"\s*(?:\[\[[^\]]+\]\]\s*)?\d[\d,]*(?:\.\d+)?\s*(?:万元|元)", _l):
+            _merged[-1] += MARKER.sub("", _l).strip()
         else:
             _merged.append(_l)
     lines = _merged
@@ -67,6 +72,7 @@ def main():
         span = ev[max(0,i-16):i] if i >= 0 else ev
         _lab = list(re.finditer(r"投标总报价|投标总价|总报价|投标报价|总价", span))
         if _lab: span = span[_lab[-1].end():]  # round27: 优惠后投标总价是最终总价
+        span = re.sub(r"优惠后|下浮后", "", span)  # round29: 投标总价（优惠后）
         # round17: 税额/合价/单价/分项/基数 spans are components, not
         # totals (R1 税额50000 and R5 该项合价300000 were grabbed as
         # competing totals, drowning the real quote alarm in noise)
@@ -77,6 +83,9 @@ def main():
     for _l in lines:  # round27: 非法金额格式报警不崩溃不静默
         if re.search(r"(?:投标总报价|投标总价|总报价|总价)\s*[:：]\s*[,，]+\s*(?:万元|元)", _l):
             flag(f"总价金额格式异常待核: {_l.strip()[:60]}")
+    for _l in lines:  # round29: total label with no parseable amount
+        if re.search(r"(?:投标总报价|投标总价|总报价|总价)[^\d，。；]{0,6}[:：]\s*$", _l):
+            flag(f"总价金额未解析待核: {_l.strip()[:60]}")
     vals = {money(v, u) for v, u, _, _ in totals}
     if len(vals) > 1: flag(f"总价不唯一（元）: {sorted(vals)} 证据 {totals}")
     if a.limit and vals and max(vals) > Decimal(str(a.limit)):
@@ -122,12 +131,18 @@ def main():
     if any("分项" in l for l in lines):
         parts_sum_check("分项枚举(万元)", enum)
     durs = collect(lines, r"工期[^\d]{0,10}(\d+)\s*(?:日历天|天)")
-    dvals = {int(v) for v, _, _ in durs}
+    def _safe_int(v):
+        return int(v) if len(v) <= 6 else None
+    if any(_safe_int(v) is None for v, _, _ in durs):
+        flag("工期数值异常待核: 工期数字过长不可核")
+    dvals = {_safe_int(v) for v, _, _ in durs if _safe_int(v) is not None}
     if len(dvals) > 1: flag(f"工期多处不一致: {sorted(dvals)} 证据 {durs}")
     if a.duration and dvals and max(dvals) > a.duration:
         flag(f"工期超要求: {max(dvals)} > {a.duration} 日历天")
     vals_v = collect(lines, r"(?:投标有效期|响应有效期|有效期)[\s\S]{0,30}?(\d+)\s*(?:日历天|天)")
-    vvals = {int(v) for v, _, _ in vals_v}
+    if any(_safe_int(v) is None for v, _, _ in vals_v):
+        flag("有效期数值异常待核: 有效期数字过长不可核")
+    vvals = {_safe_int(v) for v, _, _ in vals_v if _safe_int(v) is not None}
     if any(v > 1000 for v in vvals): flag(f"有效期异常值待核: {sorted(v for v in vvals if v > 1000)}天")
     if len(vvals) > 1: flag(f"有效期多处不一致: {sorted(vvals)}")
     if a.validity and vvals and min(vvals) < a.validity:
@@ -140,7 +155,7 @@ def main():
     nvals = {v for v, _, _ in names}
     # v1.8.0: consortium of 2 is not a name inconsistency (round-2 FP)
     _consortium = any(re.search(r"联合体成员|组成联合体|联合体投标|联合体牵头", l)
-                      and not re.search(r"不接受|未组成|非联合体|不存在|没有|不组成|不得.*联合体", l)
+                      and not re.search(r"不接受|未组成|非联合体|不存在|没有|不组成|不得.*联合体|不适用|不采用|无联合体", l)
                       for l in lines)
     if len(nvals) > 1 and not (len(nvals) == 2 and _consortium):
         flag(f"投标人名称不一致: {sorted(nvals)}")
@@ -263,12 +278,13 @@ def main():
         unit = cm.group(2)
         items = []
         for prev in reversed(lines[max(0, idx - 14):idx]):
-            im = re.search(r"(?:合计|共计)\s*(\d+)\s*" + unit, prev) or \
-                re.search(r"(\d+)\s*" + unit, prev)
-            if im and re.search(r"[:：]|展厅|分区|班次|厅|区|岗|人员|培训", prev):
+            im = re.search(r"(?:合计|共计)\s*(\d+)\s*" + unit, prev)
+            _line_items = [int(im.group(1))] if im else \
+                _count_items(prev, unit)  # round29: every item on the line
+            if _line_items and re.search(r"[:：]|展厅|分区|班次|厅|区|岗|人员|培训", prev):
                 if re.search(r"总人数|总数量|汇总", prev):
                     continue
-                items.append(int(im.group(1)))
+                items.extend(reversed(_line_items))
             elif prev.strip() == "":
                 continue
             elif items and re.search(r"清单|目录|如下|以下", prev):
@@ -331,7 +347,7 @@ def main():
         return money(m.group(1), m.group(2)) if m else None
     for idx, ln in enumerate(lines):
         tax = _amt(r"税额", ln)
-        if tax is None or tax == 0:
+        if tax is None:  # round29: zero tax still must satisfy the triple
             continue
         pre = [x for x in (_amt(r"(?:优惠后)?不含税(?:金额)?", w)
                            for w in lines[max(0, idx - 4):idx + 1])
@@ -350,15 +366,16 @@ def main():
     _disc = collect2(lines, r"(?:优惠下浮金额|下浮金额)[^\d，。；]{0,8}(\d[\d,]*(?:\.\d+)?)\s*(万元|元)")
     _after = collect2(lines, r"下浮后[^，。；]{0,12}金额[^\d，。；]{0,8}(\d[\d,]*(?:\.\d+)?)\s*(万元|元)")
     _base = collect2(lines, r"(?:可竞争项目含税合计|下浮前[^，。；]{0,8}金额|优惠前[^，。；]{0,8}金额)[^\d，。；]{0,8}(\d[\d,]*(?:\.\d+)?)\s*(万元|元)")
-    if _rate and _disc and _base:
-        r = Decimal(_rate[0][0]) / 100
-        base_v = money(_base[0][0], _base[0][1])
-        disc_v = money(_disc[0][0], _disc[0][1])
+    # round29: every discount group checked, not only the first
+    for _gi in range(min(len(_rate), len(_disc), len(_base))):
+        r = Decimal(_rate[_gi][0]) / 100
+        base_v = money(_base[_gi][0], _base[_gi][1])
+        disc_v = money(_disc[_gi][0], _disc[_gi][1])
         if abs(base_v * r - disc_v) > Decimal("0.01"):
-            flag(f"优惠下浮金额不符: 基数{base_v:,.2f}x{_rate[0][0]}%"
+            flag(f"优惠下浮金额不符: 基数{base_v:,.2f}x{_rate[_gi][0]}%"
                  f"={base_v * r:,.2f} != 声称下浮金额{disc_v:,.2f}")
-        if _after:
-            after_v = money(_after[0][0], _after[0][1])
+        if _gi < len(_after):
+            after_v = money(_after[_gi][0], _after[_gi][1])
             if abs(base_v - disc_v - after_v) > Decimal("0.01"):
                 flag(f"下浮后金额不符: 基数{base_v:,.2f}-下浮{disc_v:,.2f}"
                      f"={base_v - disc_v:,.2f} != 声称下浮后{after_v:,.2f}")
@@ -474,7 +491,7 @@ def main():
                        f"差额{_fmt(_sum - _claimed)}元 @{_loc} "
                        f"证据 {_s[:90]}")
     # (q1b) markdown table amount_sum: |名称|金额| rows + |合计|金额|
-    _tbl_parts = []; _amt_col = None
+    _tbl_parts = []; _amt_col = None; _amt_col_unit = "元"
     for _ln in lines:
         _cells = [c.strip() for c in _ln.strip().strip("|").split("|")]
         if _ln.strip().startswith("|") and any(
@@ -482,6 +499,7 @@ def main():
                 re.fullmatch(r"\d[\d,]*(?:\.\d+)?\s*(万元|元)?", c) for c in _cells):
             _amt_col = next(i for i, c in enumerate(_cells)
                             if re.search(r"金额|合价", c))
+            _amt_col_unit = "万元" if "万元" in _cells[_amt_col] else "元"
             continue
         if len(_cells) >= 2 and _ln.strip().startswith("|"):
             if len(_cells) > 2 and _amt_col is None:
@@ -491,7 +509,7 @@ def main():
                                _cells[_ci])
             if not _nm:
                 continue
-            _v = money(_nm.group(1), _nm.group(2) or "元")
+            _v = money(_nm.group(1), _nm.group(2) or _amt_col_unit)
             if re.search(r"合计|总计|总价", _cells[0]):
                 if len(_tbl_parts) >= 2:
                     _sum = sum(v for _, v in _tbl_parts)
@@ -504,10 +522,11 @@ def main():
                                f"{_fmt(_v)}元 差额{_fmt(_sum - _v)}元 "
                                f"证据 {_ln[:90]}")
                 _tbl_parts = []
-            elif not re.search(r"名称|项目|分项|序号", _cells[0]):
+            elif not re.fullmatch(r"名称|项目|分项|序号", _cells[0]):
+                # round29: 甲项目/乙项目 data rows are parts, not headers
                 _tbl_parts.append((_cells[0], _v))
         elif _ln.strip() and not _ln.strip().startswith("|"):
-            _tbl_parts = []; _amt_col = None
+            _tbl_parts = []; _amt_col = None; _amt_col_unit = "元"
     # (q2) unit_price: prose qty x unit price vs claimed 合价， plus
     # markdown table rows |名称|数量|单价|合价|. Tolerance covers
     # unit-price rounding (qty x 0.005 + 0.5 yuan).
@@ -539,7 +558,7 @@ def main():
                              if _nm else None)
             if len(_nums) >= 3 and all(v is not None for v in _nums[-3:]):
                 _qty, _unit, _claimed = _nums[-3], _nums[-2], _nums[-1]
-                if _qty == int(_qty) and _qty <= 100000 and \
+                if 0 < _qty <= 100000 and \
                         abs(_qty * _unit - _claimed) > \
                         _qty * Decimal("0.005") + Decimal("0.5"):
                     _qflag(("unit_price_tbl", _ln[:60]),
@@ -636,14 +655,20 @@ def main():
                     continue
                 if len(lab) == 2 and not re.search(r"班|厅|岗|区|组$", lab):
                     continue
-                out.setdefault((lab, m.group(3)), set()).add(int(m.group(2)))
+                _unit = "人" if m.group(3) in ("人", "名") else m.group(3)
+                out.setdefault((lab, _unit), set()).add(int(m.group(2)))
             return out
         _tq = _label_counts(read_input(a.tender))
         _bq = _label_counts("\n".join(lines))
+        _bid_text = "\n".join(lines)
         for (lab, unit) in sorted(set(_tq) & set(_bq)):
             if _tq[(lab, unit)] != _bq[(lab, unit)]:
                 flag(f"定额对照不符: {lab} 招标{sorted(_tq[(lab, unit)])}{unit} "
                      f"!= 标书{sorted(_bq[(lab, unit)])}{unit}")
+        for (lab, unit) in sorted(set(_tq) - set(_bq)):
+            if lab not in _bid_text:
+                flag(f"定额对照未找到: {lab} 招标{sorted(_tq[(lab, unit)])}{unit} "
+                     f"标书未见该定额项待核")
 
     print(f"consistency issues: {bad}")
     return 2 if bad else 0

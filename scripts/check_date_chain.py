@@ -80,11 +80,21 @@ def find_periods(text):
     periods = []
     for lab in PERIOD_LABELS:
         for m in re.finditer(
-                re.escape(lab) + r"([^。；\n]{0,26}?)(\d+)\s*(年|个月|月|日历天|天|日)",
+                re.escape(lab) + r"([^。；\n]{0,26}?)(\d+(?:\.\d+)?)\s*(年|个月|月|日历天|天|日)",
                 text):
-            mid, n, unit = m.group(1), int(m.group(2)), m.group(3)
-            if n <= 0 or mid.rstrip().endswith(("-", "－", "负")):
+            mid, unit = m.group(1), m.group(3)
+            # round29: mid swallowing digits/dot truncated 1.5年 to 5年
+            if re.search(r"\d|\.", mid):
+                continue
+            _val = float(m.group(2)); n = int(_val)
+            if _val <= 0 or mid.rstrip().endswith(("-", "－", "负")):
                 continue  # round25: negative/zero period never read as positive
+            if "." in m.group(2):
+                _months = _val * 12 if unit == "年" else _val if unit in ("个月", "月") else 0
+                if unit in ("日历天", "天", "日") or _months != int(_months):
+                    continue  # non-integral month period: 未核, never truncate
+                periods.append((lab, int(_months), 0, m.start(), m.group(0)[:60]))
+                continue
             if re.search(r"届满|到期|至\s*$", mid):
                 continue
             if unit == "年" and n > 50:
@@ -100,7 +110,7 @@ def find_periods(text):
             periods.append((lab, months,
                             n if unit in ("日历天", "天", "日") else 0,
                             m.start(), m.group(0)[:60]))
-    for m in re.finditer(r"(\d+)\s*(年|个月|月)\s*(?:免费)?(?:质保|保修|质量保证)",
+    for m in re.finditer(r"(?<![\d.])(\d+)\s*(年|个月|月)\s*(?:免费)?(?:质保|保修|质量保证)",
                          text):
         n, unit = int(m.group(1)), m.group(2)
         if n <= 0 or (unit == "年" and n > 50) or (unit in ("个月", "月") and n > 600):
@@ -156,6 +166,7 @@ def main() -> int:
             starts.append(("起算", dt, m.start(), m.group(0)[:60]))
     ends = labelled_dates(text, ["届满", "到期"])
     periods = find_periods(text)
+    _used_ends = set()
     reported = set()
     flagged_ends = set()
     for lab, months, days, pos, ctx in periods:
@@ -167,7 +178,14 @@ def main() -> int:
         local_ends = [x for x in ends if abs(x[2] - pos) <= 500]
         if not cand or not local_ends:
             continue
-        elab, edt, _, ectx = min(local_ends, key=lambda e: abs(e[2] - pos))
+        # round29: prefer an end in the same sentence as the period and
+        # never reuse another clause's expiry date
+        def _end_key(e):
+            lo, hi = min(pos, e[2]), max(pos, e[2])
+            same_sent = not re.search(r"[。；\n]", text[lo:hi])
+            return (e[2] in _used_ends, not same_sent, abs(e[2] - pos))
+        elab, edt, _epos, ectx = min(local_ends, key=_end_key)
+        _used_ends.add(_epos)
         # round25: inverted start/end is a finding, not a filter
         _near = min(cand, key=lambda x: abs(x[2] - pos))
         if _near[1] > edt:
@@ -200,6 +218,9 @@ def main() -> int:
             text):
         sdt, edt = mk(*m.groups()[:3]), mk(*m.groups()[3:6])
         n = int(m.group(7))
+        if n > 3650:
+            flag(f"有效期天数异常不可核: 声称{n}日历天超出可核范围, 人工确认")
+            continue
         _incl = "含起止" in m.group(0) or "含起算日" in text[m.end():m.end()+20]
         if sdt and edt and (edt - sdt).days != n and not (_incl and (edt - sdt).days == n - 1):
             flag(f"有效期天数与起止日期不符: 自{sdt}起至{edt}止日期差"
@@ -208,8 +229,9 @@ def main() -> int:
                  f"含起算日口径为{(edt - sdt).days + 1}天, 人工确认口径)")
     _dl_src = a.deadline
     if not _dl_src and tender:
-        _am = list(re.finditer(r"(?:补遗|作废|改为|更正为)[^。；\n]{0,30}?投标截止[^。；\n]{0,20}?" + DATE, tender)) or \
-              list(re.finditer(r"投标截止[^。；\n]{0,14}?" + DATE, tender))
+        _am = list(re.finditer(r"(?:补遗|改为|更正为|调整为|延至)[^。；\n]{0,30}?投标截止[^。；\n]{0,20}?" + DATE, tender)) or \
+              [m for m in re.finditer(r"投标截止[^。；\n]{0,14}?" + DATE, tender)
+               if not re.search(r"作废|废止|取消", tender[max(0, m.start()-12):m.start()])]
         if _am:
             _d = mk(*_am[-1].groups())
             if _d: _dl_src = _d.isoformat()
@@ -230,7 +252,8 @@ def main() -> int:
         # round25: drop only history sentences; negated mention keeps para
         para = "。".join(s for s in re.split(r"。", para)
                          if not (("业绩" in s or "证明材料" in s)
-                                 and not re.search(r"不引用|不涉及|无业绩|未引用", s)))
+                                 and not re.search(r"不引用|不涉及|无业绩|未引用", s)
+                                 and not re.search(r"本项目|开工|工期|计划竣工|拟于", s)))
         chain = {}
         for lab in ["合同签订", "开工", "竣工", "验收"]:
             ds = [d for l, d, p, c in labelled_dates(para, [lab])
@@ -325,13 +348,14 @@ def main() -> int:
     # --- round16 lane: 证书/授权有效期覆盖投标截止日 ---
     deadline = mk(*a.deadline.split("-")) if a.deadline else None
     if deadline is None and tender:
-        _ms = list(re.finditer(r"(?:补遗|作废|改为|更正为)[^。；\n]{0,30}?投标截止[^。；\n]{0,20}?" + DATE, tender)) or \
-              list(re.finditer(r"投标截止(?:时间|日期|日)?[^。；\n]{0,14}?" + DATE, tender)) or \
+        _ms = list(re.finditer(r"(?:补遗|改为|更正为|调整为|延至)[^。；\n]{0,30}?投标截止[^。；\n]{0,20}?" + DATE, tender)) or \
+              [m for m in re.finditer(r"投标截止(?:时间|日期|日)?[^。；\n]{0,14}?" + DATE, tender)
+               if not re.search(r"作废|废止|取消", tender[max(0, m.start()-12):m.start()])] or \
               list(re.finditer(DATE + r"[^。；\n]{0,10}?投标截止", tender))
         if _ms:
             deadline = mk(*_ms[-1].groups())
     cert_ends = {}
-    for m in re.finditer(r"(?:证书|授权|资质|许可证)[^。；\n]{0,40}?有效期(?:为|自)\s*" + DATE + r"\s*(?:至|到|-)\s*" + DATE, text):
+    for m in re.finditer(r"(?:证书|授权|资质|许可证)[^。；\n]{0,40}?有效期(?:为|自|：|:)?\s*" + DATE + r"\s*(?:至|到|-)\s*" + DATE, text):
         dt = mk(*m.groups()[3:6])
         if dt: cert_ends.setdefault(dt, m.group(0)[:80])
     for m in re.finditer(r"有效期(?:至|到|为)\s*" + DATE, text):
@@ -398,7 +422,8 @@ def main() -> int:
     for para in [p for p in re.split(r"\n\s*\n|\n", text) if p.strip()]:
         para = "。".join(s for s in re.split(r"。", para)
                          if not (("业绩" in s or "证明材料" in s)
-                                 and not re.search(r"不引用|不涉及|无业绩|未引用", s)))
+                                 and not re.search(r"不引用|不涉及|无业绩|未引用", s)
+                                 and not re.search(r"本项目|开工|工期|计划竣工|拟于", s)))
         if not re.search(r"计划|拟于|承诺|我公司", para):
             continue
         for m in re.finditer(

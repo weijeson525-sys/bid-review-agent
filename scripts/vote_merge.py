@@ -97,9 +97,24 @@ def main() -> int:
     args = ap.parse_args()
     flags = []
     per_clause = {}
+    seen_sources = set()
     for path in args.inputs:
+        # round29: same source (same path or byte-identical copy) votes once
+        import hashlib, os
+        try:
+            digest = hashlib.sha256(open(path, "rb").read()).hexdigest()
+        except OSError as e:
+            flags.append(f"输入不可读 {path}: {e} 已剔除不投票"); continue
+        src_key = (os.path.realpath(path), digest)
+        if src_key in seen_sources or digest in {d for _, d in seen_sources}:
+            flags.append(f"重复来源 {path}: 同一输入重复传入，已剔除不重复投票")
+            continue
+        seen_sources.add(src_key)
         d = load(path)
-        findings = d.get("findings") or []
+        if not isinstance(d, dict) or not isinstance(d.get("findings"), list):
+            flags.append(f"结构异常 {path}: findings 缺失或非列表，已剔除不投票")
+            continue
+        findings = d["findings"]
         claimed = (d.get("summary") or {}).get("findings")
         if claimed is not None and claimed != len(findings):
             flags.append(f"计数不符 {path}: summary声称{claimed} "
@@ -107,6 +122,9 @@ def main() -> int:
         seen = set()
         source_rows = {}
         for fd in findings:
+            if not isinstance(fd, dict):
+                flags.append(f"非法判定条目 {path}: 非对象条目 {fd!r} 已剔除不投票")
+                continue
             if not fd.get("id") or fd.get("verdict") not in STRICT:
                 flags.append(f"非法判定条目 {path}: id={fd.get('id')!r} "
                              f"verdict={fd.get('verdict')!r} 已剔除不投票")
@@ -127,6 +145,8 @@ def main() -> int:
             source_rows[fd.get("id")] = fd
         for cid, fd in source_rows.items():
             per_clause.setdefault(cid, []).append(fd)
+    if not per_clause:
+        flags.append("无判定条目: 全部输入为空/异常，合并结果不得当作通过")
     merged = []
     for cid in sorted(per_clause, key=lambda x: str(x)):
         rows = per_clause[cid]

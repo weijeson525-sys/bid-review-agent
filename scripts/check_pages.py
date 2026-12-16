@@ -6,7 +6,9 @@ from pathlib import Path
 from _guard import read_input
 def main():
     ap=argparse.ArgumentParser(); ap.add_argument("file"); ap.add_argument("--min-chars",type=int,default=20)
-    a=ap.parse_args(); text=read_input(a.file)
+    a=ap.parse_args()
+    if a.min_chars < 1: ap.error("--min-chars 须 >=1（0/负数会关闭空白页检测）")
+    text=read_input(a.file)
     parts=re.split(r"\[\[(p\.\d+)\]\]",text); blank=[]
     if len(parts)<3:
         print("无 [[p.N]] 页码标记（DOCX¶坐标或未抽取），空白页未核，拒绝报平安",file=sys.stderr); return 2
@@ -29,5 +31,10 @@ def main():
                 body=stripped if len(stripped)<a.min_chars else body
         if len(body)<a.min_chars: blank.append((loc,len(body)))
     for loc,n in blank: print(f"BLANK {loc}: 仅 {n} 字（空白页/扫描页/缺页，人工确认）")
-    print(f"blank pages: {len(blank)}"); return 2 if blank else 0
+    # round29: page-number sequence gaps/duplicates = missing pages
+    nums=[int(loc[2:]) for loc,_ in pages]; seq=[]
+    for prev,cur in zip(nums,nums[1:]):
+        if cur!=prev+1: seq.append((prev,cur))
+    for prev,cur in seq: print(f"PAGESEQ 页码断档/重复: p.{prev} -> p.{cur}（缺页或抽取丢页，人工确认）")
+    print(f"blank pages: {len(blank)}"); return 2 if (blank or seq) else 0
 if __name__=='__main__': sys.exit(main())

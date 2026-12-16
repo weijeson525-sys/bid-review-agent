@@ -77,12 +77,34 @@ def perf_section(text):
     return "\n".join(buf)
 
 
+def expiry_dates(ln):
+    # round29: only dates bound to an expiry label count; a 复审预约/
+    # 申请/打印/签发 date on the same line never extends validity
+    out = []
+    for m in DATE_RE.finditer(ln):
+        prefix = ln[max(0, m.start() - 16):m.start()]
+        if re.search(r"复审|预约|申请|打印|签发|颁发|发证|换发申请", prefix):
+            continue
+        if not re.search(r"有效期|到期|届满|失效|截至|至\s*$|至", prefix):
+            continue
+        try:
+            out.append(date(int(m.group(1)), int(m.group(2)), int(m.group(3))))
+        except ValueError:
+            pass
+    return out
+
+
 def claimed_projects(text):
     sec = perf_section(text)
     n = 0
     for ln in sec.splitlines():
         if re.search(r"项目|工程|万元|合同", ln):
-            n += len(re.findall(r"20\d{2}\s*年", ln))  # round27 同行多项目
+            years = len(re.findall(r"20\d{2}\s*年", ln))  # round27 同行多项目
+            if years:
+                n += years
+            elif re.search(r"项目|工程", ln) and (DATE_RE.search(ln)
+                                                  or "万元" in ln):
+                n += 1  # round29: numeric-date / amount-only project rows
     m = re.search(r"(?:完成|提供|同类项目|类似业绩)[^。\n]{0,12}?(\d+)\s*项", text)
     declared = int(m.group(1)) if m else None
     return max(n, declared or 0), declared, n
@@ -91,8 +113,18 @@ def claimed_projects(text):
 def check_perf(text):
     claimed, declared, listed = claimed_projects(text)
     rings = []
-    _ev_text = "\n".join(ln for ln in text.splitlines()
-                          if not re.search(r"应提供|须提供|评审要求|要求[:：]|应提交|须提交", ln))
+    # round29: negated proof （未提供…) and duplicated catalogue lines
+    # never count as independent evidence
+    _seen_lines, _ev_lines = set(), []
+    for ln in text.splitlines():
+        if re.search(r"应提供|须提供|评审要求|要求[:：]|应提交|须提交|"
+                     r"未提供|未提交|未附|缺少|缺失|无附件|待补|尚未提供", ln):
+            continue
+        _key = re.sub(r"[\s目录重复清单]+", "", ln)
+        if _key in _seen_lines:
+            continue
+        _seen_lines.add(_key); _ev_lines.append(ln)
+    _ev_text = "\n".join(_ev_lines)
     for name, rx in PERF_RINGS:
         mentions = len(rx.findall(_ev_text))  # round27 要求句不算证明
         # 合同 ring: contract-amount mentions in the业绩 list are claims,
@@ -122,12 +154,15 @@ def check_persons(text, deadline, require_social):
             # window: all lines mentioning this name
             win = "\n".join(ln for ln in text.splitlines() if name in ln)
             cert = bool(CERT_WORDS.search(win))
-            cert_no = bool(re.search(r"证书编号|注册编号|执业[^\n]{0,6}编号",
-                                     win))  # round27 身份证编号不冒充
+            # round29: the number field must carry an actual value
+            cert_no = bool(re.search(
+                r"(?:证书编号|注册编号|执业[^\n]{0,6}编号)\s*[:：]?\s*"
+                r"(?!(?:无|待补|暂无|/|—|-{2,})(?:[\s，。；]|$))"
+                r"[A-Za-z0-9][A-Za-z0-9\-]{3,}", win))
             expiry_ok = None
             if deadline:
                 ds = [d for ln in win.splitlines() if EXPIRY_HINT.search(ln)
-                      for d, _ in find_dates(ln)]  # round27 任意日期不冒充有效期
+                      for d in expiry_dates(ln)]
                 expiry_ok = any(d >= deadline for d in ds) if ds else None
             social = bool(re.search(r"社保|社会保险", win))
             missing = []
@@ -162,19 +197,34 @@ def check_qual(text, deadline, bidder):
             for i, ln in enumerate(lines):
                 if rx.search(ln) and i + 1 < len(lines):
                     ctx.append(lines[i + 1])
-            subject_ok = any(bidder in ln for ln in ctx)
+            # round29: exact 主体 field, or a boundary-delimited occurrence
+            # （乙甲公司 must not match bidder 甲公司 by substring)
+            subject_ok = False
+            for ln in ctx:
+                fm = re.search(r"(?:主体|持有人|单位名称|企业名称)\s*[:：]\s*"
+                               r"([^\s，。；、]{2,40})", ln)
+                if fm:
+                    if fm.group(1).strip() == bidder:
+                        subject_ok = True
+                    continue
+                for bm in re.finditer(re.escape(bidder), ln):
+                    before = ln[bm.start() - 1] if bm.start() else ""
+                    after = ln[bm.end()] if bm.end() < len(ln) else ""
+                    if not re.match(r"[\u4e00-\u9fff]", before or " ") and \
+                       not re.match(r"[\u4e00-\u9fff]", after or " "):
+                        subject_ok = True
         expiry_ok = None
         if deadline and present:
             ds = []
             for ln in hit_lines:
                 if EXPIRY_HINT.search(ln):
-                    ds += [d for d, _ in find_dates(ln)]
+                    ds += expiry_dates(ln)
             # also next-line expiry (table layout)
             for i, ln in enumerate(lines):
                 if rx.search(ln) and i + 1 < len(lines):
                     if EXPIRY_HINT.search(lines[i + 1]) and not any(
                             rx2.search(lines[i + 1]) for _, rx2 in QUAL_RINGS):
-                        ds += [d for d, _ in find_dates(lines[i + 1])]
+                        ds += expiry_dates(lines[i + 1])
             expiry_ok = any(d >= deadline for d in ds) if ds else None
         status = "齐" if present else "缺环"
         if present and subject_ok is False:

@@ -145,6 +145,11 @@ def cert_alarms(tender, bid, dl):
     last_name = None
     clauses = [c for c in re.split(r"(?<=[。；，、\n])", bid) if c.strip()]
     for sent in clauses:
+        # round29: an unrelated subject's validity （项目服务有效期至…)
+        # must not inherit the previous cert group via last_name
+        if last_name and not re.search(r"证书|证号|持有人|获证|许可证明|许可证|资质证明", sent) \
+           and re.search(r"(?:项目服务|服务期|合同|工期|质保|保修|投标有效期|响应有效期)[^。；]{0,10}有效期", sent):
+            continue
         if not re.search(r"证书|证号|持有人|获证|许可证明|许可证|资质证明", sent) and \
            not (last_name and re.search(r"颁发|签发|有效期|届满|到期|编号|持有人", sent)):
             continue
@@ -193,9 +198,11 @@ def cert_alarms(tender, bid, dl):
         for m in re.finditer(r"(?:颁发|签发|发证|颁证|核发|获证|生效)(?:日期|日|时间)?(?:为|：|:|于)?[^。；\n]{0,8}?" + DATE, text):
             d = mkdate(m)
             if d and d not in issues: issues.append(d)
+            elif not d: out.append(f"CERT 证书日期非法待核: {label}发证日期{m.group(1)}-{m.group(2)}-{m.group(3)}不存在")
         for m in re.finditer(DATE + r"[^。；\n]{0,8}(?:颁发|签发|发证|核发|获颁)", text):
             d = mkdate(m)
             if d and d not in issues: issues.append(d)
+            elif not d: out.append(f"CERT 证书日期非法待核: {label}发证日期{m.group(1)}-{m.group(2)}-{m.group(3)}不存在")
         months = validity_months(text)
         if months is None and kind == "name":
             months = rule_by_name.get(key, generic_rule)
@@ -207,6 +214,13 @@ def cert_alarms(tender, bid, dl):
                 d2 = mkdate(m2)
                 if d2 and d2 >= dl and ("原" in text or "续期" in text or "新证书" in text):
                     renewed_ok = True
+        # round29: expired + future expiries with no renewal relation
+        # stated = conflicting records, 待核 instead of silent renewal
+        _straddle = any(d < dl for d in expiries) and renewed_ok and \
+            not re.search(r"续期|换发|新证|新证书|原证|延期获准|续期获准", text)
+        if _straddle:
+            out.append(f"CERT 证书多有效期关系待核: {label}届满{sorted(expiries)} "
+                       f"跨截止{dl}且未声明续期/换发关系")
         for d in expiries:
             if d < dl and not renewed_ok:
                 out.append(f"CERT 证书届满早于截止: {label}届满{d} < 投标截止{dl}")

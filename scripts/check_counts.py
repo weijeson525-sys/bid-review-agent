@@ -32,7 +32,8 @@ from _guard import read_input
 UNITS = "人|名|台|组|套|件|场|项|个|份|根|只|辆|张|本|册|位|点"
 _CN = {"一": 1, "二": 2, "两": 2, "三": 3, "四": 4, "五": 5, "六": 6,
        "七": 7, "八": 8, "九": 9, "十": 10, "壹": 1, "贰": 2, "叁": 3,
-       "肆": 4, "伍": 5, "陆": 6, "柒": 7, "捌": 8, "玖": 9, "拾": 10}
+       "肆": 4, "伍": 5, "陆": 6, "柒": 7, "捌": 8, "玖": 9, "拾": 10,
+       "百": 100, "佰": 100, "千": 1000, "仟": 1000, "万": 10000}
 
 
 def num(tok):
@@ -45,10 +46,22 @@ def num(tok):
                      r"([一二三四五六七八九壹贰叁肆伍陆柒捌玖]?)", tok)
     if m:
         return _CN.get(m.group(1), 1) * 10 + _CN.get(m.group(2), 0)
+    if re.fullmatch(r"[一二两三四五六七八九十百千万壹贰叁肆伍陆柒捌玖拾佰仟]+", tok):
+        # round29: 一百二十 / 壹佰贰拾 style numerals
+        total, cur = 0, 0
+        for ch in tok:
+            v = _CN[ch]
+            if v < 10:
+                cur = v
+            elif v == 10000:
+                total = (total + cur) * 10000; cur = 0
+            else:
+                total += (cur or 1) * v; cur = 0
+        return total + cur
     return None
 
 
-NUM = r"(\d+|[一二两三四五六七八九十壹贰叁肆伍陆柒捌玖拾]{1,3})"
+NUM = r"(\d+|[一二两三四五六七八九十百千万壹贰叁肆伍陆柒捌玖拾佰仟]{1,6})"
 COUNT = NUM + r"\s*(" + UNITS + r")"
 MARKER = re.compile(r"\[\[(p\.\d+|¶\d+|L\d+)\]\]")
 THRESH = re.compile(r"每|不少于|不低于|不得少于|至少|最多|不超过|不得超过|第$|不高于")
@@ -91,7 +104,8 @@ def labelled_counts(text, unit=None):
     out = []
     for m in re.finditer(COUNT, text):
         v, u = num(m.group(1)), m.group(2)
-        if v is None or (unit and u != unit):
+        if v is None or (unit and u != unit
+                         and {u, unit} != {"人", "名"}):
             continue
         pre = text[max(0, m.start() - 8):m.start()]
         if THRESH.search(pre):
@@ -151,7 +165,7 @@ def lane_count_sum(lines, sents, al):
             before, after = s[:cm.start()], s[cm.end():]
             if re.search(r"其中|具体包括|包括|如下|：|:", after[:8]):
                 parts = [(lab, v) for lab, v, u, *_ in
-                         labelled_counts(after.split("；")[0], unit)]
+                         labelled_counts(after, unit)]  # round29: ；分项不截断
                 cw = CNTWORD.search(before)
                 if cw and num(cw.group(1)) and len(parts) > num(cw.group(1)):
                     parts = parts[:num(cw.group(1))]
@@ -170,9 +184,9 @@ def lane_count_sum(lines, sents, al):
             if cw and num(cw.group(1)) and len(parts) > num(cw.group(1)):
                 parts = parts[-num(cw.group(1)):]
             elif len(parts) >= 2:
-                total = sum(v for _, v in parts)
-                if not (re.search(r"、|，|；", seg) and
-                        abs(total - claimed) <= max(4, claimed * 0.35)):
+                # round29: explicit enumeration before the claim is checked
+                # however large the discrepancy (no near-miss gate)
+                if not re.search(r"、|，|；", seg):
                     continue
                 parts = parts[-8:]
             sub = ("allocation_sum" if re.search(r"区|厅|楼层|馆|层", seg)
@@ -215,7 +229,17 @@ def lane_count_sum(lines, sents, al):
             if abs(total - claimed) <= max(4, claimed * 0.35):
                 check(parts, claimed, unit, s, loc)
     # multi-line / table enumeration then 合计 line
-    run = []
+    run = []; _qty_col = None; _qty_unit = ""
+    for ln in lines:
+        _s = ln.strip()
+        if _s.startswith("|"):
+            _cells = [c.strip() for c in _s.strip("|").split("|")]
+            _qi = next((i for i, c in enumerate(_cells)
+                        if re.search(r"人数|数量|名额", c)), None)
+            if _qi is not None and any("序号" in c for c in _cells):
+                _qty_col = _qi
+                _qty_unit = "人" if "人数" in _cells[_qi] else ""
+    
     for ln in lines:
         s = ln.strip()
         cells = [c.strip() for c in s.strip("|").split("|")] if s.startswith("|") else []
@@ -223,15 +247,22 @@ def lane_count_sum(lines, sents, al):
         is_claim = bool(cm and re.search(r"合计|总计|共计|总数|汇总", s[:cm.end()]))
         if is_claim and run:
             claimed, unit = num(cm.group(1)), cm.group(2)
-            parts = [(lab, v) for lab, v, u in run if u == unit]
+            _ueq = {unit, "名" if unit == "人" else "人" if unit == "名" else unit}
+            parts = [(lab, v) for lab, v, u in run if u in _ueq]
             if len(parts) < 2:
-                parts = [(lab, v) for lab, v, u in run if u in (unit, "")]
+                parts = [(lab, v) for lab, v, u in run if u in _ueq | {""}]
             if claimed is not None and len(parts) >= 2:
                 check(parts[-12:], claimed, unit, s, "?")
             run = []
             continue
         item = None
-        if len(cells) >= 2:
+        if len(cells) >= 2 and _qty_col is not None and _qty_col < len(cells) \
+                and not re.search(r"名称|数量|序号|人数|合计|总计", cells[0]):
+            _nm = re.fullmatch(NUM + r"\s*(" + UNITS + r")?", cells[_qty_col])
+            if _nm and num(_nm.group(1)) is not None:
+                item = (cells[0][-14:], num(_nm.group(1)),
+                        _nm.group(2) or _qty_unit)
+        elif len(cells) >= 2:
             for cell in cells[1:]:
                 nm = re.fullmatch(NUM + r"\s*(" + UNITS + r")?", cell)
                 if nm and num(nm.group(1)) is not None and \
@@ -287,13 +318,16 @@ def lane_multiply(sents, al):
 
 def lane_ratio_claim(sents, al):
     for i, (s, loc) in enumerate(sents):
-        if len(re.findall(r"\d+(?:\.\d+)?\s*%", s)) >= 3:
-            continue  # pct enumeration is pct_sum lane, not ratio_claim
         for pm in re.finditer(
                 r"(?:占比|比例|所占比例|占[^，。；%]{0,12}?总人数|占团队|占全体)"
                 r"(?:的比例)?(?:为|是|达|：|:)?\s*(\d+(?:\.\d+)?)\s*%", s):
             claimed = float(pm.group(1))
             seg = s[:pm.start()]
+            # round29 guard: pure pct enumeration (no headcounts in the
+            # sentence itself) belongs to pct_sum, not ratio_claim
+            if len(re.findall(r"\d+(?:\.\d+)?\s*%", s)) >= 3 and \
+                    len(labelled_counts(seg, "人")) < 2:
+                continue
             if len(labelled_counts(seg, "人")) < 2:
                 back = "。".join(x[0] for x in sents[max(0, i - 3):i])
                 seg = (back + "。" if back else "") + seg
@@ -306,7 +340,10 @@ def lane_ratio_claim(sents, al):
                       or re.search(r"总|团队|全体", lab)]
             vals = [v for _, v, *_ in counts]
             total = totals[-1] if totals else max(vals)
-            part_c = [(lab, v) for lab, v, *_ in counts if v != total]
+            # round29: exclude the total record by identity/label, not by
+            # value -- a part equal to the total is a real 100% part
+            part_c = [(lab, v) for lab, v, *_ in counts
+                      if v != total or not re.search(r"总|团队|全体|全员", lab)]
             if not part_c or total <= 0:
                 continue
             subj = s[:pm.start()]
@@ -314,7 +351,11 @@ def lane_ratio_claim(sents, al):
                        if len(lab) >= 2 and lab[-4:] in subj or
                        (len(lab) >= 4 and lab[:4] in subj)]
             lab, part = (matched or part_c)[-1]
-            if part >= total:
+            if part > total:
+                al.flag("ratio_claim",
+                        f"计数复算[ratio_claim] {lab or '分项'}{part}人 > 总数"
+                        f"{total}人 占比关系异常 @{loc} 证据 {s[:90]}",
+                        key=("ratio_claim_over", part, total, claimed))
                 continue
             real = part / total * 100
             if abs(real - claimed) > 1.0:
@@ -327,7 +368,7 @@ def lane_ratio_claim(sents, al):
 
 def lane_pct_sum(sents, al):
     for i, (s, loc) in enumerate(sents):
-        cm0 = re.search(r"(?:权重|占比|比例)[^。；]{0,10}?(?:合计|总计)"
+        cm0 = re.search(r"(?:权重|占比|比例)[^。；\d%]{0,10}?(?:合计|总计)"
                         r"(?:为|是|：|:)?\s*(\d+(?:\.\d+)?)\s*%", s)
         if cm0:
             claimed0 = float(cm0.group(1))
@@ -351,9 +392,9 @@ def lane_pct_sum(sents, al):
                     elif back:
                         break
                 parts0 = list(reversed(back)) + parts0
-            if len(parts0) >= 3:
+            if len(parts0) >= 2:
                 total0 = sum(v for _, v in parts0)
-                if 50 <= total0 <= 150 and abs(total0 - claimed0) > 0.5:
+                if abs(total0 - claimed0) > 0.5:
                     detail = ";".join(f"{lab or '分项'}={v}%" for lab, v in parts0)
                     al.flag("pct_sum",
                             f"计数复算[pct_sum] 分项[{detail}] 复算合计{total0:.1f}% "
@@ -369,7 +410,7 @@ def lane_pct_sum(sents, al):
                   float(m.group(1)))
                  for m in re.finditer(r"(\d+(?:\.\d+)?)\s*%", seg)
                  if not THRESH.search(seg[max(0, m.start() - 6):m.start()])]
-        if len(parts) < 3:
+        if len(parts) < (2 if cm else 3):
             continue
         claimed = float(cm.group(1)) if cm else 100.0
         if not cm and not re.search(r"构成|如下|分别为", s):
@@ -409,7 +450,7 @@ def bid_values_for(label, unit, bid_counts):
                 label in label_variants(lab) or \
                 (len(lab) >= 3 and (lab in label or label in lab)) or \
                 (len(core) >= 3 and core in lab) or \
-                (len(bcore) >= 3 and bcore in label) or pref >= 4 or \
+                (len(bcore) >= 3 and bcore in label) or \
                 (len(label) >= 5 and label[-5:] in lab) or \
                 (len(lab) >= 5 and lab[-5:] in label):
             vals.append(v)
@@ -754,7 +795,7 @@ def extract_ratio_reqs(tender_sents):
                 if not match.group("percent"):
                     if not 0 < value <= 1:
                         continue
-                    value = float(_pair_fraction(value) * 100)
+                    value = _pair_fraction(value) * 100  # round29: keep Fraction
                 add(row, match.group("subject"), value, match.group("denom"),
                     clause.start() + match.start("value"), clause.start() + match.end())
     return out
@@ -781,8 +822,9 @@ def _pair_count_records(rows, variants, unit):
             for pattern in patterns:
                 for match in re.finditer(pattern, row["text"]):
                     # round23 C07: 未持证/不具备X 不得满足持证/X
-                    pre = row["text"][max(0, match.start() - 4):match.start()]
-                    if re.search(r"(?:未|不具备|不具有|没有|无|非)$", pre):
+                    pre = row["text"][max(0, match.start() - 8):match.start()]
+                    if re.search(r"(?:未|不具备|不具有|没有|无|非|不持有|未持有|"
+                                 r"未取得|未具备|不具备|未获得|尚未取得)$", pre):
                         continue
                     if _pair_is_fact(row, match.start("n")):
                         out.append(_pair_observation(row, match, variant))
@@ -995,7 +1037,8 @@ def _pair_check_ratio(tender_text, bid_text, al):
                 if _pair_total_matches(total, denom):
                     scored.append((_pair_score(part, total, denom), total))
             best = _pair_best(scored)
-            # [3] 同等最高分的任一候选满足，即不报警。
+            # [3] 同等最高分的任一候选满足，即不报警。缺失证据归语义
+            # 车道（round20 口径：无分子/无角色数不误报），本车道只算数。
             if not best or any(
                 _pair_fraction(part["n"]) * 100 >= _pair_fraction(t["n"]) * _pair_fraction(minimum)
                 for t in best
@@ -1452,6 +1495,15 @@ def _old_check_ratio_per(tender_text, bid_text, bid_sents, tender_sents, bid_cou
                 continue
             for pm in re.finditer(r"(?:占比|比例|占[^，。；%]{0,14}?|为|达)"
                                   r"\s*(\d+(?:\.\d+)?)\s*%", bs):
+                # round29: pct must belong to this subject's clause, not
+                # another subject in the same sentence
+                _seg_start = max(bs.rfind("，", 0, pm.start()),
+                                 bs.rfind("；", 0, pm.start()),
+                                 bs.rfind("、", 0, pm.start())) + 1
+                _seg = bs[_seg_start:pm.start()]
+                if not any(v in _seg for v in variants) and \
+                        not re.fullmatch(r"\s*(?:占比|比例|所占比例)?\s*", _seg):
+                    continue
                 pre = bs[max(0, pm.start() - 8):pm.start()]
                 if re.search(r"不低于|不得低于|不少于|至少|不小于",
                              pre + bs[pm.start():pm.start() + 4]):
@@ -1568,7 +1620,7 @@ def lane_tender(tender_text, bid_text, bid_sents, al):
     for kind, lab, v, unit, ev in reqs:
         vals = bid_values_for(lab, unit, bid_counts)
         if not vals:
-            continue
+            continue  # 缺失证据归语义车道，计数车道只做算术对照
         sub = ("copies" if unit == "份" and lab in
                ("正本", "副本", "电子版", "电子文件", "纸质版", "纸质文件")
                else "allocation" if alloc_labels.search(lab)
