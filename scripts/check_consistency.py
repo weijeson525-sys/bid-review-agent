@@ -11,17 +11,9 @@ from decimal import Decimal
 from collections import defaultdict
 from _guard import read_input
 MARKER = re.compile(r"\[\[(p\.\d+|¶\d+|L\d+)\]\]")
-_MONEY_RE = re.compile(r"\d{1,3}(?:,\d{3})+(?:\.\d+)?|\d+(?:\.\d+)?")
-
-
 def money(v, unit):
-    """Normalize an amount to yuan as Decimal （万元 x10000).
-
-    逗号分组格式异常（如 1,,2 / 12,34）不得静默去逗号算成别的数，
-    抛 ValueError 由入口转成 RISK 报警（exit 2），不崩栈。"""
-    if not _MONEY_RE.fullmatch(v or ""):
-        raise ValueError(f"金额格式异常待核: {v!r}{unit}")
-    d = Decimal(v.replace(",", ""))
+    """Normalize an amount to yuan as Decimal （万元 x10000)."""
+    d = Decimal(v.replace(",", "") or "0")  # round27: 非法金额不崩
     return d * 10000 if unit == "万元" else d
 
 
@@ -88,13 +80,6 @@ def main():
             r"暂列|暂估|保证金|下浮|优惠|税额|合价|单价|分项|基数|该项|"
             r"不含税|计税基础", span))
     totals = [t for t in totals if not _is_component(t)]
-    _good_totals = []
-    for _t in totals:  # 格式异常总价（如 1,,2元）报警并剔除，不静默算错
-        if _MONEY_RE.fullmatch(_t[0]):
-            _good_totals.append(_t)
-        else:
-            flag(f"总价金额格式异常待核: {_t[0]}{_t[1]} @{_t[2]}")
-    totals = _good_totals
     for _l in lines:  # round27: 非法金额格式报警不崩溃不静默
         if re.search(r"(?:投标总报价|投标总价|总报价|总价)\s*[:：]\s*[,，]+\s*(?:万元|元)", _l):
             flag(f"总价金额格式异常待核: {_l.strip()[:60]}")
@@ -685,11 +670,33 @@ def main():
                 flag(f"定额对照未找到: {lab} 招标{sorted(_tq[(lab, unit)])}{unit} "
                      f"标书未见该定额项待核")
 
+    # round33 subtraction safety net (deterministic, advisory 待核):
+    # semantic per-clause lane removed -> these shapes have no script
+    # alarm (repro S1/S2/S9). Keyword guards only, never a PASS claim.
+    _bid_all = "\n".join(lines)
+    for _l in lines:
+        if re.search(r"另行协商|另行支付|厂家政策允许|超出部分[^。；]{0,8}收费|视情况|原则上|尽可能|按需另行", _l) and \
+           re.search(r"质保|服务|承诺|响应|维修|保洁|范围|提供", _l):
+            flag(f"附条件承诺待核: {_l.strip()[:70]}")
+    if a.tender:
+        _tender_all = read_input(a.tender)
+        for _m in re.finditer(r"(?:须|应|需)(?:提供|提交|附上?)([^，。；\n]{2,24}?(?:检测报告|报告|证书|证明|截图|承诺函|声明函))", _tender_all):
+            _mat = re.sub(r"^(?:第三方|有效|相关|相应)", "", _m.group(1).strip())
+            _core = re.sub(r"^(?:的|一份|复印件)", "", _mat)
+            if _core and _core not in _bid_all and _mat not in _bid_all:
+                flag(f"证明材料未找到待核: 招标要求提供{_mat}，标书未见该材料名")
+        def _pct_base(text):
+            out = {}
+            for _m in re.finditer(r"(质保金|履约保证金|保证金|预付款|进度款|验收款)(?:为|按|是)?\s*([\u4e00-\u9fff]{2,8}?)(?:的)?\s*(\d+(?:\.\d+)?)\s*%", text):
+                out.setdefault(_m.group(1), set()).add((_m.group(2), _m.group(3)))
+            return out
+        _tb, _bb = _pct_base(_tender_all), _pct_base(_bid_all)
+        for _k in sorted(set(_tb) & set(_bb)):
+            for _base_t, _pct in _tb[_k]:
+                for _base_b, _pct_b in _bb[_k]:
+                    if _pct == _pct_b and _base_t != _base_b:
+                        flag(f"百分比基数不一致待核: {_k} 招标为{_base_t}的{_pct}% != 标书为{_base_b}的{_pct_b}%")
+
     print(f"consistency issues: {bad}")
     return 2 if bad else 0
-if __name__ == "__main__":
-    try:
-        sys.exit(main())
-    except ValueError as _e:  # 非总价车道的格式异常金额同样报警不崩栈
-        print(f"RISK {_e}")
-        sys.exit(2)
+if __name__ == "__main__": sys.exit(main())

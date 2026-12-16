@@ -1,18 +1,11 @@
-import importlib.util, os, pathlib, sys
-# 对照代码（v2/shadow 版）不在本仓：路径可配置，缺失时明确跳过，
-# 不让干净检出在导入阶段崩。设 BID_ROUND28_C_DIR 指向对照目录可跑全量。
-SCRIPTS = pathlib.Path(__file__).resolve().parent.parent / 'scripts'
-W = pathlib.Path(os.environ.get(
-    'BID_ROUND28_C_DIR', pathlib.Path.home()/'workspace/bid-round28-c'))
-if not (W/'code/partial_triage_v2.py').is_file():
-    print(f'SKIP test_round28_c: 对照代码不存在 {W}/code'
-          '（设 BID_ROUND28_C_DIR 后重跑）')
-    sys.exit(0)
+import importlib.util, pathlib, sys
+H = pathlib.Path.home()
+W = H/'workspace/bid-round28-c'
 sys.path.insert(0, str(W/'code'))
 def load(n,p):
     s=importlib.util.spec_from_file_location(n,p); m=importlib.util.module_from_spec(s); s.loader.exec_module(m); return m
 v2 = load('v2', str(W/'code/partial_triage_v2.py'))
-cur = load('cur', str(SCRIPTS/'partial_triage.py'))
+cur = load('cur', str(H/'workspace/custom-skills/bid-review-agent/scripts/partial_triage.py'))
 rel = load('rel', str(W/'code/check_relations.py'))
 
 def F(reason, evidence='投标人承诺建立台账并记录处理过程', grade='P1'):

@@ -386,20 +386,20 @@ def addendum_alarms(tender, bid):
         if len(chain) > 1 and any(o is None for o, n in chain):  # round27: 无旧值链仍须查主文旧值
             om = None
             for probe in (item, re.sub(r"(?:人数|配置|周期|要求|数量|频次|时限)$", "", item)):
-                om = re.search(re.escape(probe) + r"[^。；\n]{0,25}?(\d+(?:\.\d+)?(?:年|小时|分钟|份|人|名|课时|日|天|套|次|个月|台|件|个))", main_n)
+                om = re.search(re.escape(probe) + r"[^。；\n]{0,25}?(\d+(?:\.\d+)?(?:年|小时|分钟|份|人|名|课时|日|天|套|次|个月|台|件|个|万元|元|%))", main_n)
                 if om: break
             if om and _norm_val(om.group(1)) != final_new and _norm_val(om.group(1)) not in superseded:
                 superseded.append(_norm_val(om.group(1)))
         if not superseded:  # no-old form: old value from main text same item
             om = None
             for probe in (item, re.sub(r"(?:人数|配置|周期|要求|数量|频次|时限)$", "", item)):
-                om = re.search(re.escape(probe) + r"[^。；\n]{0,25}?(\d+(?:\.\d+)?(?:年|小时|分钟|份|人|名|课时|日|天|套|次|个月|台|件|个)|每(?:半年|年|季度|月|\d+个月)\d+次|[高中低]级职称)", main_n) or \
+                om = re.search(re.escape(probe) + r"[^。；\n]{0,25}?(\d+(?:\.\d+)?(?:年|小时|分钟|份|人|名|课时|日|天|套|次|个月|台|件|个|万元|元|%)|每(?:半年|年|季度|月|\d+个月)\d+次|[高中低]级职称)", main_n) or \
                      re.search(r"(\d+(?:\.\d+)?(?:人|名|份|套))[^。；\n]{0,10}?" + re.escape(probe), main_n)
                 if om: break
             if om and _norm_val(om.group(1)) != final_new:
                 superseded = [_norm_val(om.group(1))]
             if not superseded:
-                unit = re.search(r"(分钟|小时|课时|个月|年|人|名|台|件|个|份|套|天|日|次)$", final_new)
+                unit = re.search(r"(分钟|小时|课时|个月|年|人|名|台|件|个|份|套|天|日|次|万元|元|%)$", final_new)
                 if unit:
                     core0 = re.sub(r"(?:人数|配置|周期|要求|数量|频次|时限)$", "", item)
                     for sent in sentences(main_n):

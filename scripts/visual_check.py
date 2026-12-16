@@ -208,9 +208,68 @@ def image_coverage(pdf):
     return cov
 
 
+_PAGE_MARKER = re.compile(
+    r"\[\[\s*(?:[pP]\.\s*(\d+)|[pP]age\s*(\d+)|第\s*(\d+)\s*页)\s*\]\]")
+# Marker-like tokens that are NOT parseable page markers: single
+# brackets, non-numeric page, bare 第N页 line.  Their presence with no
+# parseable marker must be loud, never a silent {} (round32 residual:
+# page_texts("第1页\n...盖章") == {} read as "no demand anywhere").
+_PAGE_MARKER_LIKE = re.compile(
+    r"\[\[[^\]]*(?:[pP]\.|[pP]age|第\s*\S{1,6}\s*页)[^\]]*\]\]"
+    r"|\[\s*[pP]\.\s*\d+\s*\]|(?m:^\s*第\s*\d+\s*页\s*$)")
+
+
+def _marker_pages(text):
+    return [int(next(g for g in m.groups() if g is not None))
+            for m in _PAGE_MARKER.finditer(text)]
+
+
+def page_marker_diagnostics(text):
+    """Explicit marker problems: malformed / duplicate / gap /
+    non-monotonic / empty page.  Empty list = clean mapping."""
+    issues = []
+    pages = _marker_pages(text)
+    if not pages:
+        like = _PAGE_MARKER_LIKE.findall(text)
+        if like:
+            issues.append("页码标记格式不可识别: %s（须 [[p.N]]）"
+                          % "、".join(like[:5]))
+        elif text.strip():
+            issues.append("抽取文本无 [[p.N]] 页码标记")
+        return issues
+    seen = set()
+    for p in pages:
+        if p in seen:
+            issues.append("页码标记重复: p.%d（文本已合并，须人工核）" % p)
+        seen.add(p)
+    if pages != sorted(pages):
+        issues.append("页码标记非单调递增: %s" % pages[:20])
+    missing = [p for p in range(min(pages), max(pages) + 1)
+               if p not in seen]
+    if missing:
+        issues.append("页码标记缺页: %s（该页签章需求未映射）"
+                      % ",".join("p.%d" % p for p in missing[:20]))
+    return issues
+
+
 def page_texts(text):
-    return {int(m.group(1)): m.group(2) for m in re.finditer(
-        r"\[\[p\.(\d+)\]\](.*?)(?=\[\[p\.\d+\]\]|\Z)", text, re.S)}
+    """{page: text}; accepts [[p.N]] / [[P. N]] / [[page N]] /
+    [[第N页]] variants, merges duplicate-page text instead of
+    overwriting.  Raises ValueError when non-empty text carries no
+    parseable marker -- silent {} would read as no seal demand."""
+    matches = list(_PAGE_MARKER.finditer(text))
+    if not matches:
+        if text.strip():
+            raise ValueError("无可识别页码标记（须 [[p.N]]）: "
+                             + "; ".join(page_marker_diagnostics(text)))
+        return {}
+    out = {}
+    for i, m in enumerate(matches):
+        page = int(next(g for g in m.groups() if g is not None))
+        end = matches[i + 1].start() if i + 1 < len(matches) else len(text)
+        seg = text[m.end():end]
+        out[page] = out[page] + "\n" + seg if page in out else seg
+    return out
 
 
 def demand_kind(t):
@@ -315,12 +374,19 @@ def main():
     if a.pool_max < 1 or a.ocr_max < 1:
         ap.error("--pool-max/--ocr-max 须为正整数")
     raw_text = read_input(a.txt)
-    ptxt = page_texts(raw_text)
-    coverage = image_coverage(a.pdf)
     flags, ocr_candidates, vision_pages = [], [], []
-    if not ptxt:
-        print("抽取文本无 [[p.N]] 页码标记，签章需求无法映射到页，未核")
-        flags.append((0, "无页码标记，签章需求映射失效"))
+    try:
+        ptxt = page_texts(raw_text)
+    except ValueError as e:
+        ptxt = {}
+        print("页码标记不可识别，签章需求无法映射到页，未核: %s" % e)
+        flags.append((0, "页码标记不可识别，签章需求映射失效: %s" % e))
+    for issue in page_marker_diagnostics(raw_text):
+        if not ptxt:
+            continue  # already flagged above
+        print("页码标记异常，未核: %s" % issue)
+        flags.append((0, "页码标记异常: %s" % issue))
+    coverage = image_coverage(a.pdf)
     with tempfile.TemporaryDirectory() as td:
         r = subprocess.run(["pdftoppm", "-r", "72", a.pdf, td + "/pg"],
                            capture_output=True)

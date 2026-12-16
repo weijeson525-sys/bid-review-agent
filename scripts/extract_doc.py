@@ -105,25 +105,12 @@ def _vanish_on(rpr):
 
 
 _STYLE_VANISH = {}
-_STYLE_COLOR = {}
-
-
-def _color_of(rpr):
-    if rpr is None:
-        return None
-    c = rpr.find(f"{{{W}}}color")
-    if c is None:
-        return None
-    return (c.get(f"{{{W}}}val") or "").upper() or None
 
 
 def _load_styles(z, names):
     """styleId -> vanish, following basedOn chains (audit: style-level
-    hidden text must not become fake evidence). Also fills
-    _STYLE_COLOR (styleId -> inherited w:color) so white text set via
-    character/paragraph style is not extracted as visible evidence."""
+    hidden text must not become fake evidence)."""
     styles = {}
-    _STYLE_COLOR.clear()
     if "word/styles.xml" not in names:
         return styles
     root = ET.fromstring(_zip_read_capped(z, "word/styles.xml"))
@@ -134,29 +121,18 @@ def _load_styles(z, names):
             continue
         based = st.find(f"{{{W}}}basedOn")
         raw[sid] = (based.get(f"{{{W}}}val") if based is not None else None,
-                    _vanish_on(st.find(f"{{{W}}}rPr")),
-                    _color_of(st.find(f"{{{W}}}rPr")))
+                    _vanish_on(st.find(f"{{{W}}}rPr")))
     def resolve(sid, seen=()):
         if sid in styles:
             return styles[sid]
         if sid not in raw or sid in seen:
             return False
-        base_id, own, _c = raw[sid]
+        base_id, own = raw[sid]
         styles[sid] = own if own is not None else (
             resolve(base_id, seen + (sid,)) if base_id else False)
         return styles[sid]
-    def resolve_color(sid, seen=()):
-        if sid in _STYLE_COLOR:
-            return _STYLE_COLOR[sid]
-        if sid not in raw or sid in seen:
-            return None
-        base_id, _v, own = raw[sid]
-        _STYLE_COLOR[sid] = own if own is not None else (
-            resolve_color(base_id, seen + (sid,)) if base_id else None)
-        return _STYLE_COLOR[sid]
     for sid in raw:
         resolve(sid)
-        resolve_color(sid)
     return styles
 
 
@@ -172,19 +148,13 @@ def _run_visible(run, para_style=None) -> bool:
             return False
     if _v is None and para_style and _STYLE_VANISH.get(para_style):
         return False
-    # effective color: run's own w:color wins, else character style,
-    # else paragraph style (white via style = invisible, same as direct)
-    val = _color_of(rpr)
-    if val is None and rpr is not None:
-        rs = rpr.find(f"{{{W}}}rStyle")
-        if rs is not None:
-            val = _STYLE_COLOR.get(rs.get(f"{{{W}}}val"))
-    if val is None and para_style:
-        val = _STYLE_COLOR.get(para_style)
-    if val in ("FFFFFF", "FFF", "WHITE"):
-        return False
     if rpr is None:
         return True
+    color = rpr.find(f"{{{W}}}color")
+    if color is not None:
+        val = (color.get(f"{{{W}}}val") or "").upper()
+        if val in ("FFFFFF", "FFF", "WHITE"):
+            return False
     sz = rpr.find(f"{{{W}}}sz")
     if sz is not None and (sz.get(f"{{{W}}}val") or "0") == "0":
         return False

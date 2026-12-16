@@ -48,11 +48,50 @@ def units_of(text):
         # split groups: text, full, pnum, paranum, Lnum, text, ...
         if len(parts) == 1:
             buf.append(line); continue
-        if parts[0].strip():
-            buf.append(parts[0].strip())
+        # round33: a chapter heading immediately before a coordinate
+        # marker on the same line ("第一章 总则 [[p.2]]") belongs to
+        # the marked unit, not the previous one -- otherwise the
+        # chapter span starts a page early and the previous chapter
+        # absorbs the heading.  Only the heading itself moves; any
+        # preceding prose stays with the previous unit.
+        pending_heading = None
+        pre = parts[0].strip()
+        if pre:
+            hm = HEADING.match(pre.strip("|").strip())
+            if hm:
+                pending_heading, pre = pre, ""
+            else:
+                hm = re.search(
+                    rf"(?<=[。；;])\s*(第[一二三四五六七八九十\d]+{CHAP_WORD}"
+                    rf"\s*[^\s，。；：、“”《》]{{2,20}})\s*$", pre)
+                if hm and HEADING.match(hm.group(1).strip()):
+                    pending_heading = hm.group(1).strip()
+                    pre = pre[:hm.start()].strip()
+            if pre:
+                buf.append(pre)
         for i in range(1, len(parts), 5):
             _full, _p, _para, _l = parts[i:i+4]
             seg = parts[i+4] if i + 4 < len(parts) else ""
+            if pending_heading is not None and (_p or _para or _l):
+                seg = pending_heading + ("\n" + seg.strip()
+                                         if seg.strip() else "")
+                pending_heading = None
+            # same shape inside a segment: "[[p.1]] 前言。第二章 资格
+            # [[p.2]]" -- trailing heading moves to the next unit.
+            if (_p or _para or _l) and any(
+                    parts[j + 1] or parts[j + 2] or parts[j + 3]
+                    for j in range(i + 5, len(parts), 5)):
+                s = seg.strip()
+                hm = HEADING.match(s.strip("|").strip())
+                if hm:
+                    pending_heading, seg = s, ""
+                else:
+                    hm = re.search(
+                        rf"(?<=[。；;\n])\s*(第[一二三四五六七八九十\d]+"
+                        rf"{CHAP_WORD}\s*[^\s，。；：、“”《》]{{2,20}})\s*$", s)
+                    if hm and HEADING.match(hm.group(1).strip()):
+                        pending_heading = hm.group(1).strip()
+                        seg = s[:hm.start()].strip()
             if _p: _lab, num = "p.", int(_p)
             elif _para: _lab, num = "¶", int(_para)
             elif _l: _lab, num = "L", int(_l)
@@ -65,6 +104,8 @@ def units_of(text):
                 num += 1000000
                 while num in units or num == cur: num += 1  # r32D 坐标碰撞不静默合并
             flush(); cur, buf = num, [seg.strip()]
+        if pending_heading is not None:
+            buf.append(pending_heading)  # no coordinate marker consumed it
     flush()
     return label or "p.", units
 

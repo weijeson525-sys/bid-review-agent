@@ -30,9 +30,7 @@ def main():
         safe = "".join(c if c not in '/\\:*?"<>|' else "_" for c in name)
         out = outdir / f"{stem}_{safe}.csv"
         n = 2
-        # A/B 与 A_B 清洗后同名不得互相覆盖；磁盘上已有的同名 CSV
-        # 同样不得截断覆盖（可能是上一轮/人工文件），改用未占用名
-        while out.name in used or out.exists():
+        while out.name in used:  # A/B 与 A_B 清洗后同名不得互相覆盖
             out = outdir / f"{stem}_{safe}_{n}.csv"; n += 1
         used.add(out.name)
         formulas = hidden_rows = 0

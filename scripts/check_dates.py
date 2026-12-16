@@ -20,7 +20,7 @@ from _guard import read_input
 
 # (?<![\w-]) 排除招标编号里的 2026-6-01 这类编号片段被误读成日期
 DATE_RE = re.compile(
-    r"(?<![\w-])(20\d{2})\s*[年\-/.]\s*(\d{1,2})\s*[月\-/.]\s*(\d{1,2})\s*日?(?![\d\-/.])")
+    r"(?<![0-9A-Za-z_-])(20\d{2})\s*[年\-/.]\s*(\d{1,2})\s*[月\-/.]\s*(\d{1,2})\s*日?(?![\d\-/.])")
 MARKER = re.compile(r"\[\[(p\.\d+|¶\d+|L\d+)\]\]")
 KINDS = [
     ("有效期至", ["有效期至", "有效期限", "有效期", "到期", "届满", "失效"]),
@@ -36,6 +36,7 @@ def main() -> int:
     ap.add_argument("file")
     ap.add_argument("--deadline", help="投标截止日 YYYY-MM-DD")
     ap.add_argument("--since", help="业绩/资格起始日 YYYY-MM-DD")
+    ap.add_argument("--fresh-days", type=int, help="截图/查询日期须在投标截止日前N日内（round33减法安全网）")
     args = ap.parse_args()
     try:
         deadline = date.fromisoformat(args.deadline) if args.deadline else None
@@ -73,6 +74,12 @@ def main() -> int:
             if deadline and dt > deadline and any(
                     w in ctx for w in ("踏勘", "现场勘查")):
                 flag += f"  <-- RISK 调查/踏勘日期晚于投标截止 {deadline}"
+                risks += 1
+            if deadline and args.fresh_days is not None and any(
+                    w in ctx for w in ("截图", "查询", "检索")) and (
+                    dt < deadline.fromordinal(deadline.toordinal() - args.fresh_days)
+                    or dt > deadline):
+                flag += f"  <-- RISK 截图/查询日期不在截止前{args.fresh_days}日窗口内（截止 {deadline}）"
                 risks += 1
             if since and dt < since and "合同签订" in line:
                 flag += f"  <-- RISK 合同签订早于资格起始 {since}"
