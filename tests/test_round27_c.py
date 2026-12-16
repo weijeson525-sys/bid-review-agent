@@ -1,10 +1,10 @@
 import importlib.util, pathlib, sys
-H = pathlib.Path.home()
-sys.path.insert(0, str(H/'workspace/custom-skills/bid-review-agent/scripts'))
+SCRIPTS = pathlib.Path(__file__).resolve().parent.parent / 'scripts'
+sys.path.insert(0, str(SCRIPTS))
 def load(n,p):
     s=importlib.util.spec_from_file_location(n,p); m=importlib.util.module_from_spec(s); s.loader.exec_module(m); return m
-cand = load('cand', str(H/'workspace/custom-skills/bid-review-agent/scripts/check_relations.py'))
-cov = load('covcand', str(H/'workspace/custom-skills/bid-review-agent/scripts/coverage_semantic.py'))
+cand = load('cand', str(SCRIPTS/'check_relations.py'))
+cov = load('covcand', str(SCRIPTS/'coverage_semantic.py'))
 A = cand.alarms
 def has(t,b,prefix): return any(x.startswith(prefix) for x in A(t,b))
 # weak forms

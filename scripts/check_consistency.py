@@ -11,9 +11,17 @@ from decimal import Decimal
 from collections import defaultdict
 from _guard import read_input
 MARKER = re.compile(r"\[\[(p\.\d+|¶\d+|L\d+)\]\]")
+_MONEY_RE = re.compile(r"\d{1,3}(?:,\d{3})+(?:\.\d+)?|\d+(?:\.\d+)?")
+
+
 def money(v, unit):
-    """Normalize an amount to yuan as Decimal （万元 x10000)."""
-    d = Decimal(v.replace(",", "") or "0")  # round27: 非法金额不崩
+    """Normalize an amount to yuan as Decimal （万元 x10000).
+
+    逗号分组格式异常（如 1,,2 / 12,34）不得静默去逗号算成别的数，
+    抛 ValueError 由入口转成 RISK 报警（exit 2），不崩栈。"""
+    if not _MONEY_RE.fullmatch(v or ""):
+        raise ValueError(f"金额格式异常待核: {v!r}{unit}")
+    d = Decimal(v.replace(",", ""))
     return d * 10000 if unit == "万元" else d
 
 
@@ -80,6 +88,13 @@ def main():
             r"暂列|暂估|保证金|下浮|优惠|税额|合价|单价|分项|基数|该项|"
             r"不含税|计税基础", span))
     totals = [t for t in totals if not _is_component(t)]
+    _good_totals = []
+    for _t in totals:  # 格式异常总价（如 1,,2元）报警并剔除，不静默算错
+        if _MONEY_RE.fullmatch(_t[0]):
+            _good_totals.append(_t)
+        else:
+            flag(f"总价金额格式异常待核: {_t[0]}{_t[1]} @{_t[2]}")
+    totals = _good_totals
     for _l in lines:  # round27: 非法金额格式报警不崩溃不静默
         if re.search(r"(?:投标总报价|投标总价|总报价|总价)\s*[:：]\s*[,，]+\s*(?:万元|元)", _l):
             flag(f"总价金额格式异常待核: {_l.strip()[:60]}")
@@ -672,4 +687,9 @@ def main():
 
     print(f"consistency issues: {bad}")
     return 2 if bad else 0
-if __name__ == "__main__": sys.exit(main())
+if __name__ == "__main__":
+    try:
+        sys.exit(main())
+    except ValueError as _e:  # 非总价车道的格式异常金额同样报警不崩栈
+        print(f"RISK {_e}")
+        sys.exit(2)

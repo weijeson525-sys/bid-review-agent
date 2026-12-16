@@ -129,7 +129,10 @@ def recompute(chk):
                 f"net={chk['net']} rate={chk['tax_rate_pct']}% "
                 f"tax应={tax} gross应={gross} claimed_tax="
                 f"{chk['claimed_tax']} claimed_gross={chk['claimed_gross']}",
-                [num_variants(chk["net"]), num_variants(chk["claimed_tax"]),
+                [num_variants(chk["net"]),
+                 num_variants(chk["tax_rate_pct"]) |
+                 {f"{chk['tax_rate_pct']}%"},
+                 num_variants(chk["claimed_tax"]),
                  num_variants(chk["claimed_gross"])])
     if t == "discount":
         after = round(chk["base"] * (1 - chk["discount_rate_pct"] / 100), 2)
@@ -138,6 +141,8 @@ def recompute(chk):
                 f"base={chk['base']} 下浮{chk['discount_rate_pct']}% "
                 f"应={after} claimed={chk['claimed_after']}",
                 [num_variants(chk["base"]),
+                 num_variants(chk["discount_rate_pct"]) |
+                 {f"{chk['discount_rate_pct']}%"},
                  num_variants(chk["claimed_after"])])
     if t == "date_expiry":
         start, claimed = d(chk["start"]), d(chk["claimed_expiry"])
@@ -145,7 +150,11 @@ def recompute(chk):
         return (claimed != expect, date_variants(expect),
                 f"start={start} +{chk['period_months']}月-1天应={expect} "
                 f"claimed={claimed} 差{(claimed-expect).days}天",
-                [date_variants(start), date_variants(claimed)])
+                [date_variants(start),
+                 num_variants(chk["period_months"]) |
+                 {f"{chk['period_months']}个月",
+                  f"{chk['period_months']}月"},
+                 date_variants(claimed)])
     if t in ("date_interval", "duration_span"):
         start, end = d(chk["start"]), d(chk["end"])
         span = (end - start).days

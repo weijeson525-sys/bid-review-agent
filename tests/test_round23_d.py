@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
 """round23 D: Astra对抗findings回归（合成）。patch待整合版。"""
 import json, os, subprocess, sys, tempfile
-sys.path.insert(0, '/home/hatch/workspace/bid-round23/D/patch/scripts')
+SCRIPTS = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "scripts")
+sys.path.insert(0, SCRIPTS)
 import eval_gate as eg, score_matrix as sm
 fails = 0
 def check(name, cond):
@@ -13,7 +14,7 @@ def alarms(tender, bid):
         pad = "\n本文件为合成测试文本，用于计数复算验证，无其他数量要求。" * 3
         open(td+"/t.txt","w").write(tender+pad); open(td+"/b.txt","w").write(bid+pad)
         r = subprocess.run([sys.executable,
-            "/home/hatch/workspace/bid-round23/D/patch/scripts/check_counts.py",
+            os.path.join(SCRIPTS, "check_counts.py"),
             td+"/b.txt","--tender",td+"/t.txt","--json"],
             capture_output=True, text=True)
         return json.loads(r.stdout)["alarms"]

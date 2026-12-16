@@ -82,10 +82,11 @@ def exact_lines(doc, quote):
     # line of every fragment; exact iff every fragment is verbatim.
     frags = [f.strip() for f in re.split(r"[。；\n]", quote)
              if len(f.strip()) >= 8]
-    lines, found = [], 0
+    lines, found, verbatim = [], 0, 0
     for f in frags:
         i = doc.find(f)
         if i < 0 and re.sub(r"\s+", "", f) in re.sub(r"\s+", "", doc):
+            # 空白归一命中不是逐字命中，不得计入 exact
             lines.append(f[:400]); found += 1; continue
         if i >= 0:
             start = doc.rfind("\n", 0, i) + 1
@@ -93,8 +94,8 @@ def exact_lines(doc, quote):
             line = doc[start:end if end >= 0 else len(doc)].strip()[:400]
             if line not in lines:
                 lines.append(line)
-            found += 1
-    if frags and found == len(frags):
+            found += 1; verbatim += 1
+    if frags and verbatim == len(frags):
         return lines, True
     if lines:
         return lines, False

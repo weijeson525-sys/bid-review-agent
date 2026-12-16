@@ -21,5 +21,8 @@ def fake(prompt,n_clauses=10,batch_token_ceiling=8000):
 base._call_pool=fake
 raw,sec,rmap,pc,shape=L.judge_batch_chunked_long(tender,bid,clauses)
 print("patched_prompt_chars",pc,"rmap_clauses",len(rmap))
-assert pc<20000 and "招标义务条款" not in captured["prompt"].split("[投标文件相关片段]")[0].replace("待判定条款（招标原文摘录）","") or pc<20000
+assert pc<20000
+# 招标全文（同句重复1500次）不得整段塞入；只允许条款摘录+少量招标上下文
+_rep = captured["prompt"].count("招标义务条款：投标人须提交材料并满足数值要求。")
+assert _rep * 23 < len(tender) // 10, _rep  # 入模招标重复句 < 全文1/10
 print("PASS")
