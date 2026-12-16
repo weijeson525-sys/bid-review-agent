@@ -119,7 +119,7 @@ def drop_reason(cat, kw, line, nxt_line):
                      # round16: labelled covB true hits dropped by
                      # round15 shapes （需提供证明材料/虚假资质承诺/
                      # 恶意串通承诺/分包具体内容填空） -- never drop
-                     r"需提供|证明材料|虚假|恶意串通|"
+                     r"需提供|证明材料|虚假|恶意串通|否决|禁止|"
                      r"可以分包履行的具体内容", own):
         if re.search(r"中小企业|小微企业|合同份额|预留份额", own) \
                 and re.search(r"联合体|分包|视同|价格.{0,6}扣除|"
@@ -181,7 +181,9 @@ def drop_reason(cat, kw, line, nxt_line):
             return "不良记录碎行"
         if re.search(r"废标后[^。；]{0,24}废标理由|无效质疑|"
                      r"视为放弃质疑|质疑[^。；]{0,24}不予接受|"
-                     r"逾期系统将拒绝接收", own):
+                     # round26 Astra p4F2: bid-file late rejection is
+                     # a redline, not 质疑 procedure, unless 质疑 named
+                     r"质疑[^。；]{0,24}逾期[^。；]{0,12}拒绝接收", own):
             return "质疑程序句"
         if re.search(r"统一社会信用代码\s+注册资本|履历\s+业绩|"
                      r"资质等级证书编号[:：]\s*$", own):
@@ -202,7 +204,7 @@ def drop_reason(cat, kw, line, nxt_line):
                      r"分包人在分包合同项下的义务|与第三人串通给甲方|"
                      r"树立正确的[^。；]{0,24}信誉|具有相关资质的第三", own):
             return "合同碎行"
-        if re.search(r"平台[”\"]?拒收|系统将拒绝接收|本表所指的控股|"
+        if re.search(r"质疑[^。；]{0,24}(?:平台[”\"]?拒收|系统将拒绝接收)|本表所指的控股|"
                      r"接受联合体的，还应遵守|联合体中的一方或者多方共同交纳|"
                      r"不得参加[^。；]{0,24}(?:宴请|评审活动|代理的政府采购)|"
                      r"关于分包合同价款支付的约定|依法重新招标|"
@@ -245,24 +247,28 @@ def drop_reason(cat, kw, line, nxt_line):
         return "保证名词化"
     if kw == "验收" and "验收规范" in own and re.search(r"GB|JGJ|规范\s*$", own):
         return "验收规范清单"
-    if kw == "培训" and re.search(r"培训(资料|手册)", own):
+    if kw == "培训" and re.search(r"培训(资料|手册)", own) \
+            and not re.search(r"提交|交付|提供|日内|须|应", own):
         return "培训资料"
     if kw == "保险" and re.search(
             r"社会保险|养老保险|保险机构|统筹保险金|保险、利润|运输、保险", own) \
             and not re.search(r"购买.{0,12}保险|责任保险|投保", own):
         return "保险非投保要求"
     if kw == "营业执照" and "电子营业执照" in own and re.search(
-            r"系统|平台|手册|扫码|登录", own):
+            r"系统|平台|手册|扫码|登录", own) \
+            and not re.search(r"须提供|提供|提交|上传|附", own):
         return "电子营业执照系统名"
     if cat == "证明材料" and kw == "中标通知书" and not re.search(
             r"附上|附件|附后|须附|应附|随附|提供|复印件|扫描件", own):
         return "中标通知书误分类"
     if kw == "分包" and not re.search(r"(?<!划)分包(?!件)", own):
         return "分包跨词"
-    if kw == "核心产品" and "不适用" in own:
+    if kw == "核心产品" and re.search(
+            r"核心产品[^。；]{0,8}不适用|不适用[^。；]{0,8}核心产品",
+            own) and not re.search(r"须|必须|国产|品牌", own):
         return "核心产品不适用"
     if cat == "证明材料" and kw == "职称" and not re.search(
-            r"具有|须|高级|中级|工程师|要求", own):
+            r"具有|须|需|提供|提交|证书|高级|中级|工程师|要求", own):
         return "职称表头"
     # --- spiral-9 weak-word context v2 (round2 out-of-sample sample) ---
     conseq = any(c in own for c in CONSEQ) or "无效" in own or "否则" in own
@@ -272,12 +278,13 @@ def drop_reason(cat, kw, line, nxt_line):
                "实质性标记") and not conseq and re.search(
             r"^(我方|我公司|本公司|我单位)(承诺|声明)|我方承诺除", own):
         return "模板承诺正文"
-    if kw == "虚假" and re.search(r"虚假(陈述|宣传)", own):
+    if kw == "虚假" and re.search(r"虚假(陈述|宣传)", own) \
+            and not re.search(r"禁止|不得|严禁|无效|否决", own):
         return "虚假陈述套话"
     if kw == "承诺" and re.search(r"履职尽责承诺|承诺的(质量|工期|服务)", own) \
             and not re.search(r"承诺函|承诺书", own):
         return "承诺评分项名"
-    if kw == "核心产品" and not re.search(r"品牌|评审|得分|价格", own):
+    if kw == "核心产品" and not re.search(r"品牌|评审|得分|价格|须|必须|国产|进口", own):
         return "核心产品勾选/背景"
     if kw == "权重" and not re.search(r"%|分|占", own + nxt):
         return "权重无数值"
@@ -336,10 +343,12 @@ def _downgrade_guard(cat,kw,t,ctx=''):
 
 def downgrade_reason(cat, kw, line, prev_line='', nxt_line=''):
     t=_norm(line); ctx=_norm(prev_line)+'|'+_norm(nxt_line)
+    # round26 Astra p5F1: guard first -- a scoring/definition
+    # fragment must not downgrade a line carrying a redline duty
+    if _downgrade_guard(cat,kw,t,ctx): return None
     if re.search(r'每有一项得\s*\d+(?:\.\d+)?\s*分[^。；]{0,20}最高得|业绩得\s*\d+\s*分，本项最高得',t):
         return '评分描述'
-    if re.search(r'本表所指的控股|直接控股股东[:：]是指|分包人[:：]是指',t): return '定义说明'
-    if _downgrade_guard(cat,kw,t,ctx): return None
+    if re.search(r'本表所指的控股|直接控股股东[:：]是指|分包人[:：]是指',t): return '定义说明' 
     # context-window types: surrounding lines identify the section.
     # Tightened on labelled covA-D with reconstructed context: broad
     # section keywords alone downgraded true hits (失信 enumeration
@@ -369,6 +378,7 @@ def downgrade_reason(cat, kw, line, prev_line='', nxt_line=''):
     # true, mostly 名单碎行/政策背景） -- redline priority keeps it.
     if re.search(r'目录|附件\d',ctx) and len(t)<=30 \
             and not re.search(r'须|必须|不得|无效|提供|资格要求',t) \
+            and not re.search(r'不接受|不得|禁止|不允许', _norm(prev_line)) \
             and not re.search(r'（1）|\(1\)|应提供|具有独立|未被',ctx):
         return '上下文:标题目录'
     # line-shape types (P0a weak keywords in non-duty shapes)
@@ -379,7 +389,8 @@ def downgrade_reason(cat, kw, line, prev_line='', nxt_line=''):
         return '定义/表单'
     if re.search(r'企业资质等级\s*项目负责人|分包项\s*分包企|资质等级证书编号|统一社会信用代码\s*注册资本',t): return '表单残留'
     if re.search(r'实质性响应.{0,12}最后报价',t): return '程序叙述'
-    if re.search(r'严重失信主体开展联合惩戒|失信联合惩戒|备忘录',t): return '政策背景'
+    if re.search(r'严重失信主体开展联合惩戒|失信联合惩戒|备忘录',t) \
+            and not re.search(r'禁止投标|禁止参加|不得参加|不得投标|资格审查不合格',t): return '政策背景' 
     if re.search(r'保证金的有效期相应延长|退还和不予退还[^。；]{0,20}规定',t): return '程序叙述'
     if re.search(r'出让出租资格、资质证书供他人投标',t): return None  # redline enumeration, keep
     if kw=='资质' and re.search(r'能力或资质而给甲方造成的全部损失',t): return '碎行'
@@ -434,8 +445,10 @@ def scan(text: str, raw_mode: bool = False) -> list[dict]:
         prev_raw = lines[i - 1] if i > 0 else ""
         prev = prev_raw if raw_mode else MARKER.sub("", prev_raw)
         joined = own + _norm(nxt)
-        if len(own) < 2:
-            continue
+        if len(own) < 2 and not any(
+                _crossing(own, _norm(nxt), w)
+                for words in CATEGORIES.values() for w in words):
+            continue  # round26 Astra p5F5: 分\n包 crossing must scan
         for cat, words in CATEGORIES.items():
             # Two-char keywords split across lines （不得\n分包） count
             # when they truly cross the boundary (audit recall group).
@@ -472,6 +485,7 @@ def scan(text: str, raw_mode: bool = False) -> list[dict]:
                 "location": location,
                 "line": i + 1,
                 "text": line.strip()[:1000],
+                "_full_norm": _norm(line),
                 "context_prev": prev.strip()[:200],
                 "context_next": nxt.strip()[:200],
             }
@@ -482,6 +496,8 @@ def scan(text: str, raw_mode: bool = False) -> list[dict]:
     scan.dropped = dropped
     scan.downgraded = downgraded
     if raw_mode:
+        for h in hits:
+            h.pop("_full_norm", None)
         return hits
     # cluster same-line multi-category hits into one disposition unit;
     # every category/keyword is preserved on the clustered hit.
@@ -498,8 +514,12 @@ def scan(text: str, raw_mode: bool = False) -> list[dict]:
         head = dict(grp[0])
         head["categories"] = [h["category"] for h in grp]
         head["keywords_all"] = [w for h in grp for w in h["keywords"]]
-        head["keywords_by_cat"] = {h["category"]: h["keywords"]
-                                   for h in grp}
+        _kbc = {}
+        for h in grp:  # round26 Astra p5F8: same eff. category merges
+            _kbc.setdefault(h["category"], []).extend(
+                w for w in h["keywords"]
+                if w not in _kbc.get(h["category"], []))
+        head["keywords_by_cat"] = _kbc
         dg = [h for h in grp if h.get("downgrade_reason")]
         if dg:
             head["downgraded_from"] = [h["downgraded_from"] for h in dg]
@@ -508,12 +528,22 @@ def scan(text: str, raw_mode: bool = False) -> list[dict]:
         clustered.append(head)
     seen, folded = {}, []
     for h in clustered:
-        k = (tuple(sorted(h["categories"])), _norm(h["text"]))
+        # round26 Astra p5F6: dedup identity is the full line, not
+        # the 1000-char display truncation; F7: folded duplicates
+        # keep every occurrence location/context for audit
+        k = (tuple(sorted(h["categories"])),
+             h.get("_full_norm") or _norm(h["text"]))
         if k in seen:
             seen[k]["dup"] = seen[k].get("dup", 1) + 1
+            seen[k].setdefault("occurrences", []).append(
+                {"location": h.get("location"), "line": h.get("line"),
+                 "context_prev": h.get("context_prev"),
+                 "context_next": h.get("context_next")})
         else:
             seen[k] = h
             folded.append(h)
+    for h in folded:
+        h.pop("_full_norm", None)
     for i, h in enumerate(folded, 1):
         h["id"] = f"H{i:04d}"
     return folded

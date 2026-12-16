@@ -981,3 +981,17 @@ F151 两问题仍未修复，整机不搬只借机制。round19 待借三项本�
   165→154（-6.7%，门 ≥20% 未过），归并组 262、nitpick 成员 14，
   精确率抽样 21.1%。证书雷 0/7、补遗雷 1/7 为 lane 召回问题，
   守卫本轮未被行使（拦截 0），不得宣称守卫已实证。
+
+## round26 证书补遗车道/lane分批bug（v1.29.0）
+
+- `scripts/check_cert_addendum.py`：逐证子句分组防合规证遮蔽，
+  明示届满与颁发+年限（中英文数字/月/年半）并行推导，主体链/
+  编号链，补遗改截止日优先+撤销恢复，补遗前置式/周期归一/
+  无旧值三方比对。round25 cert/addendum召回0/7、1/7根因即
+  遮蔽与句式未覆盖；新鲜集94.1%/94.4%干净误报0。
+- semantic_lane_long 分批合并：_call_pool返回已解析list，
+  合并须list直接extend、str才parse；except静默回首子批已删，
+  丢批必须显式失败（round26 A实证每批只回1/5）。
+- 未过门不接入清单：部分响应advisory分流（有害降级1）、
+  gap_claims（造题门侵蚀）、coverage要素仲裁（误报未降）；
+  关系弱型补句式待rebase到当前check_relations后shadow验。

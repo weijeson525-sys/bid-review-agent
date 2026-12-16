@@ -63,7 +63,10 @@ P0A = {"废标判决", "资格门槛", "实质性标记"}
 CONTRACT_SHAPES = [
     ("违约解除赔偿",
      r"违约责任|追究[^。；]{0,16}违约|解除合同|合同解除|连带责任"
-     r"|赔偿责任|承担[^。；]{0,20}(赔偿|违约)"),
+     r"|赔偿责任|承担[^。；]{0,20}(赔偿|违约)"
+     # round26 Astra p3F7: explicit 违约金 payment duty was missing
+     r"|(支付|缴纳|扣除|承担)[^。；]{0,12}违约金"
+     r"|违约金[^。；]{0,16}(支付|扣除|每日|每天|\d)"),
     ("转让分包限制",
      r"(转让|分包|转包)[^。；]{0,32}(违约|解除|责任|不得|禁止|连带)"
      r"|未经[^。；]{0,20}同意[^。；]{0,24}(分包|转让|转包)"
@@ -125,7 +128,11 @@ def contract_shape_name(text):
     segments on the same line still do."""
     for seg in re.split(r"[。；;]", text or ""):
         seg = _NEGATED_GUARANTEE.sub("", seg).strip()
-        if not seg or _TITLE_ONLY.match(seg):
+        if not seg:
+            continue
+        # round26 Astra p3F5: short Chinese segment with duty marks
+        # （乙方应承担赔偿责任） is an obligation, not a title
+        if _TITLE_ONLY.match(seg) and not _SUBSTANTIVE_MARK.search(seg):
             continue
         if _BLANK_SEGMENT.search(seg) and \
                 _TITLE_ONLY.match(_BLANK_SEGMENT.sub("", seg).strip()):
@@ -136,7 +143,11 @@ def contract_shape_name(text):
         for name, rx in _CONTRACT_RES:
             if rx.search(seg):
                 if name == "违约解除赔偿" and "不可抗力" in seg and \
-                        not re.search(r"违约责任|赔偿|追究", seg):
+                        not re.search(r"违约责任|赔偿|追究", seg) and \
+                        len(re.findall(r"解除", seg)) <= 1:
+                    # round26 Astra p3F6: a second independent
+                    # termination right in the same segment is not
+                    # exempted by the force-majeure mention
                     continue
                 return name
     return None
@@ -194,11 +205,15 @@ def _rep_keywords(h):
 
 def uncovered_hits(hits, report, cats=None, legacy=False):
     """Return the sublist of hits not accounted for in report text."""
+    # round26 Astra p3F2: hidden HTML comments are not report body
+    report = re.sub(r"<!--.*?-->", "", report, flags=re.S)
     lines = report.splitlines()
     summary = []
     for ln in lines:
         m = re.search(r"汇总处置[:：]\s*(\S+)\s*p\.(\d+)\s*[-—~]\s*p?\.(\d+)"
-                      r"[^\n]*已汇总交代[^\n]*见\S+", ln)
+                      # round26 Astra p3F9: 见/ is not a named table
+                      r"[^\n]*已汇总交代[^\n]*见[^\s，。；]{0,16}"
+                      r"(?:表|节|章|附件)", ln)
         if m and int(m.group(3)) - int(m.group(2)) <= 40:
             summary.append((m.group(1), int(m.group(2)), int(m.group(3))))
     citations = []
@@ -222,7 +237,7 @@ def uncovered_hits(hits, report, cats=None, legacy=False):
         if page is None:
             return False
         for a, b in re.findall(r"p\.(\d+)\s*[-—~]\s*p?\.(\d+)", ln):
-            if int(b) - int(a) <= 15 and int(a) <= page <= int(b):
+            if int(b) - int(a) + 1 <= 15 and int(a) <= page <= int(b):
                 return True
         return False
 
@@ -270,13 +285,34 @@ def uncovered_hits(hits, report, cats=None, legacy=False):
             ok = False
             id_re = re.compile(r"(?<![A-Za-z0-9_-])" + re.escape(h["id"])
                                + r"(?![A-Za-z0-9_-])")
+            # round26 Astra p3F3: clustered hit with a P0a category
+            # may only clear via a P0a representative keyword, never
+            # via a non-P0a cluster-mate keyword （争议 swallowing
+            # 资质证书）
+            _by_cat = h.get("keywords_by_cat") or {}
+            _p0a_cats = [c for c in _categories(h) if c in P0A]
+            if _p0a_cats and _by_cat:
+                _rep = [_by_cat[c][0] for c in _p0a_cats
+                        if _by_cat.get(c)] or _rep_keywords(h)
+            else:
+                _rep = _rep_keywords(h)
+            # round26 Astra p3F4: location substring p.7 in p.70
+            _loc_re = re.compile(re.escape(h.get("location", ""))
+                                 + r"(?!\d)") if h.get("location") else None
             for ln in lines:
+                # round26 Astra p3F1: an index line explicitly marked
+                # unexamined/undisposed is not a disposition, and a
+                # bare category noun （资格/材料） is not one either
                 if id_re.search(ln) and len(ln.strip()) >= 20 and \
-                        any(d in ln for d in DISPOSITION):
+                        not re.search(r"未核查|尚无处置|未处置|待核查|"
+                                      r"未核|索引占位", ln) and \
+                        any(d in ln for d in DISPOSITION
+                            if d not in ("资格", "材料", "合同", "评分",
+                                         "日期", "金额", "附件")):
                     ok = True
                     break
-                if any(k in ln for k in _rep_keywords(h)) and \
-                        (h["location"] in ln
+                if any(k in ln for k in _rep) and \
+                        ((_loc_re and _loc_re.search(ln))
                          or range_cited(ln, loc_page(h))):
                     ok = True
                     break

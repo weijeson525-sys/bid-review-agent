@@ -146,6 +146,13 @@ def guard_keep(h):
         r"|(须|应|必须)(提供|提交|附|出具)[^。；]{0,20}"
         r"(证明|证书|报告|材料|截图|承诺函|声明函|协议书|业绩)"
         r"|按无效|视为无效|予以否决|否决投标处理|将被拒绝|拒绝接收"
+        # round26 Astra F1: bare 投标无效/无效投标 enumeration and a
+        # concrete deadline date on a pointer/negation line escaped
+        # every later hard-keep rule via the early return below.
+        # Negation-exclusion phrasing must not self-trigger.
+        r"|(?<!不作为)(?<!不导致)(?<!不构成)(投标无效|无效投标|响应无效|报价无效)"
+        r"|\d{4}\s*年\s*\d{1,2}\s*月\s*\d{1,2}\s*日[^。；]{0,30}(截止|开标|递交|送达|提交)"
+        r"|(截止|开标|递交|送达)[^。；]{0,30}\d{4}\s*年\s*\d{1,2}\s*月"
         r"|不得参加|未被列入|不接受联合体|不得分包|不得转包"
         r"|[★▲][^。；]{0,40}(须|应|必须|提供|不低于|不超过)"
         r"|(签字|盖章|加盖公章)[^。；]{0,12}(须|应|必须)"
@@ -282,7 +289,7 @@ def guard_keep(h):
                  r"[^。；]{0,40}(合同|施工|服务|质量|安全|协调|管理|费用"
                  r"|损失|责任|义务|要求|参观|噪音)", text):
         return True
-    ctx = (h.get("context_prev", "") + "|" + h.get("context_next", ""))
+    ctx = ((h.get("context_prev") or "") + "|" + (h.get("context_next") or ""))  # round26 Astra F3: null ctx crashed guard
     for cat in _categories(h):
         if sk._downgrade_guard(cat, h.get("keyword", ""), sk._norm(text),
                                sk._norm(ctx)):
@@ -353,6 +360,8 @@ def adjudicate_batch(hits, model=None, system=None):
             r = {"id": r["id"], "label": "真命中", "type": "真命中",
                  "reason": "判定结构不合法，按真命中保留",
                  "_protocol_invalid": True}
+        r = {k: r[k] for k in ("id", "label", "type", "reason",
+                               "element") if k in r}
         prev = out.get(r["id"])
         if prev is None:
             out[r["id"]] = r
@@ -371,9 +380,15 @@ def _restore_categories(h):
     语义降级 is a pseudo-keep that leaves the red line outside
     the main queue on re-runs / resume / changed verdicts."""
     orig = h.get("downgraded_from")
-    if orig:
-        h["categories"] = list(orig)
-        h["category"] = orig[0] if orig else h.get("category", "")
+    # round26 Astra p2F1: an invalid restore source (semantic
+    # category itself, a bare string, non-strings) must not turn a
+    # kept true hit back into a pseudo-keep in the downgrade queue
+    if isinstance(orig, list) and orig and all(
+            isinstance(c, str) and c and c != SEMANTIC_CATEGORY
+            for c in orig):
+        if _categories(h) == [SEMANTIC_CATEGORY]:
+            h["categories"] = list(orig)
+            h["category"] = orig[0]
         h.pop("downgrade_reason", None)
     elif _categories(h) == [SEMANTIC_CATEGORY]:
         # round24 C03: keep verdict but no restorable origin --
@@ -424,6 +439,27 @@ def apply_verdicts(hits, verdicts, verify=None,
             h["semantic_label"] = "真命中"
             h["semantic_reason"] += "（无对抗复核结果，fail-closed保留）"
             stats["kept_no_verify"] += 1
+        elif v.get("_protocol_invalid"):
+            h["semantic_label"] = "真命中"
+            h["semantic_reason"] += "（判定协议异常，强制保留）"
+            stats["kept_protocol_invalid"] += 1
+        elif len((h.get("text") or "").strip()) > 400:
+            # round26 Astra p2F5: judges only see head+tail clip;
+            # a duty hidden in the clipped middle must not downgrade
+            h["semantic_label"] = "真命中"
+            h["semantic_reason"] += "（命中行超长裁剪，强制保留）"
+            stats["kept_truncated"] += 1
+        elif guard_keep(h):
+            # round26 Astra p2F3: guard-blocked candidates were
+            # never sent to verify; checking verify first counted
+            # them verify_missing and hid the guard exercise
+            h["semantic_label"] = "真命中"
+            h["semantic_reason"] += "（确定性护栏命中，模型误报判定被否决）"
+            stats["kept_guard_veto"] += 1
+            shape = cc.contract_shape_name(h.get("text", "")) \
+                or "other_guard"
+            h["guard_shape"] = shape
+            stats["guard_veto:" + shape] += 1
         elif verify is not None and (
                 (verify.get(h["id"]) or {}).get("label") != "误报"
                 or (verify.get(h["id"]) or {}).get("type") not in FALSE_TYPES
@@ -431,6 +467,11 @@ def apply_verdicts(hits, verdicts, verify=None,
             h["semantic_label"] = "真命中"
             h["semantic_reason"] += "（对抗复核否决降级）"
             stats["kept_verify_veto"] += 1
+            _vv = verify.get(h["id"]) or {}
+            if _vv.get("_protocol_invalid"):
+                stats["verify_protocol_invalid"] += 1
+            if isinstance(_vv.get("reason"), str):
+                h["verify_reason"] = _vv["reason"][:200]
             if h["id"] not in verify:
                 stats["verify_missing"] += 1
         elif guard_keep(h):
@@ -485,13 +526,19 @@ def main():
                 or not isinstance(h.get("categories"), list) \
                 or not h["categories"] \
                 or not all(isinstance(c, str) and c for c in h["categories"]) \
-                or not isinstance(h.get("text", ""), str):
+                or not isinstance(h.get("text", ""), str) \
+                or not all(h.get(k) is None
+                           or isinstance(h.get(k), str)
+                           for k in ("context_prev", "context_next")):
             print("hits结构不合法或id重复: %r" % (h,), file=sys.stderr)
             return 2
         _seen.add(h["id"])
     targets = [h for h in hits
                if a.all or P0A & set(_categories(h))
-               or P0A & set(h.get("downgraded_from") or [])]
+               or _categories(h) == [SEMANTIC_CATEGORY]
+               or P0A & set(h.get("downgraded_from")
+                            if isinstance(h.get("downgraded_from"),
+                                          list) else [])]
     import check_coverage as cc
     if a.report:
         report = Path(a.report).read_text(encoding="utf-8",
@@ -563,7 +610,8 @@ def main():
     print("降级命中须在报告写 汇总处置：语义降级 p.a-p.b 已汇总交代，见<表>"
           " 才清除；真命中仍逐条处置。")
     if stats.get("missing_kept") or stats.get("verify_missing") \
-            or stats.get("protocol_invalid"):
+            or stats.get("protocol_invalid") \
+            or stats.get("verify_protocol_invalid"):
         return 2
     return 0
 

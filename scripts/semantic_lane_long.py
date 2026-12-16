@@ -843,6 +843,18 @@ def deep_recheck(findings, clauses, bid, call_pool=None,
     return findings, stats
 
 
+def _merge_raws(_raws):
+    """Merge sub-batch outputs; _call_pool returns parsed list, raw str also ok.
+    Never silently drop sub-batches (round26 A bug)."""
+    _merged = []
+    for _raw in _raws:
+        if isinstance(_raw, list):
+            _merged.extend(_raw)
+        else:
+            _merged.extend(base.parse_json_array(_raw))
+    return _merged
+
+
 def judge_batch_chunked_long(tender, bid, clauses, chunk_chars=CHUNK_CHARS,
                              topk=TOPK, note="", batch_token_ceiling=8000):
     # round24 D hardening on round24 A base: dup ids rejected pre-pool,
@@ -892,12 +904,7 @@ def judge_batch_chunked_long(tender, bid, clauses, chunk_chars=CHUNK_CHARS,
                 note=note, batch_token_ceiling=batch_token_ceiling)
             _raws.append(_raw); _secs += _sec or 0
             _rmaps.update(_rm); _shapes.append(_shape)
-        _merged = []
-        for _raw in _raws:
-            try:
-                _merged.extend(base.parse_json_array(_raw))
-            except Exception:
-                return _raws[0], _secs, _rmaps, 0, _shapes[0]
+        _merged = _merge_raws(_raws)
         return (json.dumps(_merged, ensure_ascii=False), _secs,
                 _rmaps, 0, _shapes[0])
     excerpt = "\n\n".join(
@@ -934,12 +941,7 @@ def judge_batch_chunked_long(tender, bid, clauses, chunk_chars=CHUNK_CHARS,
                 note=note, batch_token_ceiling=batch_token_ceiling)
             _raws.append(_raw); _secs += _sec or 0
             _rmaps.update(_rm); _shapes.append(_shape)
-        _merged = []
-        for _raw in _raws:
-            try:
-                _merged.extend(base.parse_json_array(_raw))
-            except Exception:
-                return _raws[0], _secs, _rmaps, len(prompt), _shapes[0]
+        _merged = _merge_raws(_raws)
         return (json.dumps(_merged, ensure_ascii=False), _secs,
                 _rmaps, len(prompt), _shapes[0])
     if len(prompt) > 19500:
